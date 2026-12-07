@@ -1901,9 +1901,10 @@ function AppBody() {
     music: advancedPrefs.relocateMusic,
     video: advancedPrefs.relocateVideo,
     desktop: advancedPrefs.relocateDesktop,
+    copyTo: advancedPrefs.relocateCopy && advancedPrefs.relocateCopyTo !== "" ? advancedPrefs.relocateCopyTo : null,
   }), [
     advancedPrefs.relocateUserFolders, advancedPrefs.relocateFolders, advancedPrefs.relocateMusic,
-    advancedPrefs.relocateVideo, advancedPrefs.relocateDesktop,
+    advancedPrefs.relocateVideo, advancedPrefs.relocateDesktop, advancedPrefs.relocateCopy, advancedPrefs.relocateCopyTo,
   ]);
   // [OBS rekordbox 7.2.19 static] rekordbox runs the search under a
   // "Searching..." progress window (`UpdateMissingFiles`, a

@@ -190,8 +190,18 @@ export async function autoRelocated(report: RelocateReport, backend: Pick<Backen
     const more = report.inCollectionTotal > report.inCollection.length ? [t("and more...")] : [];
     await backend.tell([...report.inCollection, ...more].join("\n"), t("Track exists in the collection"));
   }
-  const counts = { relocated: report.relocated, unresolved: report.unresolved };
-  return report.unresolved > 0
+  if (report.copyFailed > 0) {
+    // Fork: the copies that failed, each with its reason; the rest went on.
+    const more = report.copyFailed > report.copyErrors.length ? [t("and more...")] : [];
+    await backend.tell([...report.copyErrors, ...more].join("\n"), t("Files that could not be copied"));
+  }
+  const counts = { relocated: report.relocated, unresolved: report.unresolved, copied: report.copied, failed: report.copyFailed };
+  const said = report.unresolved > 0
     ? t("{relocated} relocated, {unresolved} not found in the search folders.", counts)
     : t("{relocated} relocated.", counts);
+  const copies = [
+    report.copied > 0 ? t("{copied} copied to the relocate folder.", counts) : "",
+    report.copyFailed > 0 ? t("{failed} could not be copied.", counts) : "",
+  ].filter((line) => line !== "");
+  return [said, ...copies].join(" ");
 }

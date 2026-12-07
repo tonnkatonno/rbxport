@@ -48,7 +48,7 @@ use rbl_index::Library;
 
 use crate::commands::{announce_history, blocking, permanent_edit, reload, write_error, MAX_ROWS, RELOCATE_LABEL};
 use crate::dto::{MissingTrackDto, MissingTracksDto};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, ErrorKind};
 use crate::commands::Touched;
 use crate::state::{AppState, LibraryEdit};
 
@@ -327,7 +327,18 @@ pub struct RelocateReportDto {
     pub in_collection: Vec<String>,
     /// How many such files there were in all.
     pub in_collection_total: u32,
+    /// Files copied into the chosen folder (fork: [`RelocateSearch::copy_to`]);
+    /// zero when no folder was chosen. A file already in the folder from an
+    /// earlier run is pointed at without being copied again, so it is not here.
+    pub copied: u32,
+    /// Tracks left as they were because their file could not be copied.
+    pub copy_failed: u32,
+    /// One line for each of the first [`COPY_ERRORS_LISTED`] of those.
+    pub copy_errors: Vec<String>,
 }
+
+/// How many copy failures a report spells out; the count says the rest.
+const COPY_ERRORS_LISTED: usize = 20;
 
 /// [OBS rekordbox 7.2.19 static, `relocateSelectedFiles` @0x1012a6e64] The
 /// "Track exists in the collection" list shows the first 1000 paths, then
@@ -570,6 +581,13 @@ pub struct RelocateSearch {
     pub music: bool,
     pub video: bool,
     pub desktop: bool,
+    /// Fork addition. When set, Auto Relocate copies each file it finds into
+    /// this folder and points the track at the copy, so the library no longer
+    /// depends on where the file was found (a mounted cloud drive, a network
+    /// share, a stick). Unset or empty: the track is pointed at the found
+    /// file itself, as rekordbox does.
+    #[serde(default)]
+    pub copy_to: Option<String>,
 }
 
 /// The folders Auto Relocate walks, in rekordbox's order: the user's own
@@ -661,6 +679,123 @@ pub fn plan(
     out
 }
 
+/// What copying the found files into the chosen folder did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    /// Track id and the file it is to point at: the copy, or the found file
+    /// itself when it already lies in the folder. A track whose file could
+    /// not be copied is not here, so it stays as it was.
+    pub moves: Vec<(String, PathBuf)>,
+    /// Files copied just now.
+    pub copied: u32,
+    /// One line for each file that could not be copied.
+    pub failed: Vec<String>,
+}
+
+/// `name`, or `stem (n).ext` for `n` above 1: the name a second file of the
+/// same name takes in the folder.
+fn numbered(name: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
+    if n <= 1 {
+        return name.to_owned();
+    }
+    let path = Path::new(name);
+    let mut out = path.file_stem().map(std::ffi::OsStr::to_owned).unwrap_or_default();
+    out.push(format!(" ({n})"));
+    if let Some(extension) = path.extension() {
+        out.push(".");
+        out.push(extension);
+    }
+    out
+}
+
+/// How many names one file tries in the folder before giving up.
+const COPY_NAMES_TRIED: u32 = 999;
+
+/// Copies one file to a name in `folder` nothing else holds, or finds the
+/// earlier copy of it that is already there. Answers the path and whether a
+/// copy was made.
+///
+/// A name is free when nothing is there. A file of the same name and the same
+/// size is an earlier copy of this one and is reused, unless the collection
+/// already holds it or this run has given it to another track. Anything else
+/// takes the next numbered name, so nothing in the folder is ever replaced.
+/// The bytes go to a `.part` file that is renamed once it is whole, so a run
+/// that stops half way leaves no half-written file under a real name.
+fn copy_one(
+    found: &Path,
+    folder: &Path,
+    claimed: &std::collections::HashSet<PathBuf>,
+    taken: &impl Fn(&Path) -> bool,
+) -> std::io::Result<(PathBuf, bool)> {
+    let name = found
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the file has no name"))?;
+    // perf-ok: one `stat` of the file about to be copied, under `blocking`.
+    let size = std::fs::metadata(found)?.len();
+    for n in 1..=COPY_NAMES_TRIED {
+        let target = folder.join(numbered(name, n));
+        // perf-ok: a `stat` per name tried, under `blocking`.
+        match std::fs::metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut part_name = std::ffi::OsString::from(".");
+                part_name.push(target.file_name().unwrap_or(name));
+                part_name.push(".part");
+                let part = folder.join(part_name);
+                let copied = std::fs::copy(found, &part).and_then(|bytes| {
+                    if bytes == size {
+                        std::fs::rename(&part, &target)
+                    } else {
+                        Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the copy is shorter than the file"))
+                    }
+                });
+                if let Err(error) = copied {
+                    // perf-ok: removing the half-written file after a failed copy.
+                    let _ = std::fs::remove_file(&part);
+                    return Err(error);
+                }
+                return Ok((target, true));
+            }
+            Err(error) => return Err(error),
+            Ok(meta) if meta.is_file() && meta.len() == size && !claimed.contains(&target) && !taken(&target) => {
+                return Ok((target, false));
+            }
+            Ok(_) => {}
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{COPY_NAMES_TRIED} names of that kind are already in use in the folder"),
+    ))
+}
+
+/// Copies every file a run found into `folder`, so the tracks can be pointed
+/// at the copies. `taken` says whether a file is already a track in the
+/// collection. A track whose file cannot be copied is left out and listed in
+/// `failed`; the others go on.
+pub fn copy_found(moves: Vec<(String, PathBuf)>, folder: &Path, taken: impl Fn(&Path) -> bool) -> Copies {
+    let mut out = Copies::default();
+    let mut claimed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    for (id, found) in moves {
+        if found.starts_with(folder) {
+            // Found in the folder itself: pointing at it is the copy.
+            claimed.insert(found.clone());
+            out.moves.push((id, found));
+            continue;
+        }
+        match copy_one(&found, folder, &claimed, &taken) {
+            Ok((target, made)) => {
+                if made {
+                    out.copied += 1;
+                }
+                claimed.insert(target.clone());
+                out.moves.push((id, target));
+            }
+            Err(error) => out.failed.push(format!("{}: {error}", found.display())),
+        }
+    }
+    out
+}
+
 /// Writes one relocation run (Relocate by location, Auto Relocate) in one
 /// transaction and records it as one "Relocate" entry of the library
 /// history (#502), under the edit gate so no Undo runs between the two.
@@ -695,6 +830,10 @@ pub async fn auto_relocate<R: tauri::Runtime>(
     let library = state.library()?;
     let state_for_reload = Arc::clone(&state);
     let writing = Arc::clone(&state);
+    // The folder the found files are copied to, when one is chosen. Made
+    // here, before the walk, so a folder that cannot be used refuses the run
+    // without anything searched, copied or written.
+    let copy_to = search.copy_to.as_deref().map(str::trim).filter(|folder| !folder.is_empty()).map(PathBuf::from);
     // `blocking` is `spawn_blocking` with a name: the walk and the writes
     // happen off the async thread.
     let report = blocking("auto_relocate", move || {
@@ -703,6 +842,16 @@ pub async fn auto_relocate<R: tauri::Runtime>(
         let rows = chosen(&writing, &library, tracks.as_deref());
         if rows.is_empty() {
             return Ok(RelocateReportDto::default());
+        }
+        if let Some(folder) = &copy_to {
+            // perf-ok: one `create_dir_all`, under `blocking`.
+            std::fs::create_dir_all(folder).map_err(|error| {
+                AppError::new(
+                    ErrorKind::NotFound,
+                    format!("The folder for the relocated copies could not be used: {}.", folder.display()),
+                )
+                .with_detail(error.to_string())
+            })?;
         }
         let wanted: Vec<Wanted> = rows
             .into_iter()
@@ -737,12 +886,23 @@ pub async fn auto_relocate<R: tauri::Runtime>(
             .map(|file| file.to_string_lossy().into_owned())
             .collect();
         let unresolved = plan.unresolved;
-        let relocated = if plan.moves.is_empty() {
+        // With a folder chosen, the tracks are pointed at copies in it, not
+        // at the files where they were found.
+        let (moves, copied, copy_failed, copy_errors) = match &copy_to {
+            Some(folder) => {
+                let copies = copy_found(plan.moves, folder, |file| library.row_for_path(file).is_some());
+                let failed = u32::try_from(copies.failed.len()).unwrap_or(u32::MAX);
+                let errors = copies.failed.into_iter().take(COPY_ERRORS_LISTED).collect();
+                (copies.moves, copies.copied, failed, errors)
+            }
+            None => (plan.moves, 0, 0, Vec::new()),
+        };
+        let relocated = if moves.is_empty() {
             0
         } else {
-            record_relocation(&writing, &plan.moves)?
+            record_relocation(&writing, &moves)?
         };
-        Ok(RelocateReportDto { relocated, unresolved, in_collection, in_collection_total })
+        Ok(RelocateReportDto { relocated, unresolved, in_collection, in_collection_total, copied, copy_failed, copy_errors })
     })
     .await?;
 
@@ -1266,6 +1426,7 @@ mod tests {
             music: true,
             video: true,
             desktop: true,
+            ..RelocateSearch::default()
         };
         assert_eq!(
             search_roots(&every, music.clone(), video.clone(), desktop.clone()),
@@ -1394,7 +1555,7 @@ mod tests {
         let state = || app.state::<Arc<AppState>>();
         let search = dir.path().join("search");
         std::fs::create_dir_all(&search).unwrap();
-        let only = |folders: Vec<String>| RelocateSearch { folders, music: false, video: false, desktop: false };
+        let only = |folders: Vec<String>| RelocateSearch { folders, ..RelocateSearch::default() };
         let tracks: Vec<String> = (3..=5).map(rbl_db::fixture::track_id).collect();
 
         let report = run(auto_relocate(app.handle().clone(), state(), only(vec![search.to_string_lossy().into_owned()]), Some(tracks.clone()))).unwrap();
@@ -1416,4 +1577,147 @@ mod tests {
         run(crate::commands::redo_edit(app.handle().clone(), state())).unwrap();
         assert_eq!(tracks.iter().map(|t| link_of(&app, t)).collect::<Vec<_>>(), after);
     }
+
+    fn put(path: &Path, bytes: &[u8]) {
+        // perf-ok: a test's fixture, not a command.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn found(id: &str, path: &Path) -> (String, PathBuf) {
+        (id.to_owned(), path.to_path_buf())
+    }
+
+    #[test]
+    fn a_found_file_is_copied_into_the_folder_and_the_original_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, folder) = (dir.path().join("drive/a/song.flac"), dir.path().join("local"));
+        put(&source, b"audio");
+        std::fs::create_dir_all(&folder).unwrap();
+        let copies = copy_found(vec![found("1", &source)], &folder, untaken);
+        assert_eq!(copies.moves, [("1".to_owned(), folder.join("song.flac"))]);
+        assert_eq!((copies.copied, copies.failed.len()), (1, 0));
+        assert_eq!(std::fs::read(folder.join("song.flac")).unwrap(), b"audio");
+        assert!(source.is_file(), "the original is left where it was");
+        assert!(!folder.join(".song.flac.part").exists(), "no half-written file is left");
+    }
+
+    #[test]
+    fn a_file_already_in_the_folder_is_pointed_at_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("local");
+        let inside = folder.join("deep/song.flac");
+        put(&inside, b"audio");
+        let copies = copy_found(vec![found("1", &inside)], &folder, untaken);
+        assert_eq!((copies.moves, copies.copied), (vec![("1".to_owned(), inside.clone())], 0));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "nothing new beside it");
+    }
+
+    #[test]
+    fn a_different_file_of_the_same_name_takes_the_next_numbered_name_and_nothing_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("local");
+        put(&folder.join("song.flac"), b"old and longer");
+        let (first, second) = (dir.path().join("x/song.flac"), dir.path().join("y/song.flac"));
+        put(&first, b"first");
+        put(&second, b"second one");
+        let copies = copy_found(vec![found("1", &first), found("2", &second)], &folder, untaken);
+        assert_eq!(copies.moves, [("1".to_owned(), folder.join("song (2).flac")), ("2".to_owned(), folder.join("song (3).flac"))]);
+        assert_eq!(std::fs::read(folder.join("song.flac")).unwrap(), b"old and longer", "the file already there is untouched");
+        assert_eq!(std::fs::read(folder.join("song (2).flac")).unwrap(), b"first");
+        assert_eq!(std::fs::read(folder.join("song (3).flac")).unwrap(), b"second one");
+    }
+
+    #[test]
+    fn an_earlier_copy_is_reused_unless_the_collection_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("local");
+        let source = dir.path().join("drive/song.flac");
+        put(&source, b"audio");
+        put(&folder.join("song.flac"), b"audio");
+        let reused = copy_found(vec![found("1", &source)], &folder, untaken);
+        assert_eq!((reused.moves, reused.copied), (vec![("1".to_owned(), folder.join("song.flac"))], 0));
+
+        let held = folder.join("song.flac");
+        let elsewhere = copy_found(vec![found("1", &source)], &folder, |file| file == held);
+        assert_eq!((elsewhere.moves, elsewhere.copied), (vec![("1".to_owned(), folder.join("song (2).flac"))], 1));
+    }
+
+    #[test]
+    fn two_found_files_of_one_name_and_size_do_not_share_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("local");
+        let (a, b) = (dir.path().join("a/song.flac"), dir.path().join("b/song.flac"));
+        put(&a, b"same size 1");
+        put(&b, b"same size 2");
+        std::fs::create_dir_all(&folder).unwrap();
+        let copies = copy_found(vec![found("1", &a), found("2", &b)], &folder, untaken);
+        assert_eq!(copies.moves, [("1".to_owned(), folder.join("song.flac")), ("2".to_owned(), folder.join("song (2).flac"))]);
+        assert_eq!(copies.copied, 2);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_copied_is_listed_and_the_rest_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("local");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (good, gone) = (dir.path().join("a/good.flac"), dir.path().join("a/gone.flac"));
+        put(&good, b"audio");
+        let copies = copy_found(vec![found("1", &gone), found("2", &good)], &folder, untaken);
+        assert_eq!(copies.moves, [("2".to_owned(), folder.join("good.flac"))]);
+        assert_eq!(copies.failed.len(), 1);
+        assert!(copies.failed[0].contains("gone.flac"), "the line names the file: {:?}", copies.failed);
+    }
+
+    #[test]
+    fn numbered_names_keep_the_extension() {
+        let n = |name: &str, n| numbered(std::ffi::OsStr::new(name), n).to_string_lossy().into_owned();
+        assert_eq!((n("a.flac", 1), n("a.flac", 2), n("a.b.flac", 3), n("noext", 2)), ("a.flac".into(), "a (2).flac".into(), "a.b (3).flac".into(), "noext (2)".into()));
+    }
+
+    /// Fork: with a copy folder, an Auto Relocate run copies what it found
+    /// into it and points the tracks at the copies; Undo puts the old links
+    /// back and leaves the copies where they are.
+    #[test]
+    fn an_auto_relocate_run_with_a_copy_folder_points_the_tracks_at_the_copies() {
+        let (dir, app) = app_over_fixture();
+        let state = || app.state::<Arc<AppState>>();
+        let (search, copies) = (dir.path().join("search"), dir.path().join("copies/new"));
+        let mut options = RelocateSearch { folders: vec![search.to_string_lossy().into_owned()], ..RelocateSearch::default() };
+        options.copy_to = Some(copies.to_string_lossy().into_owned());
+        let tracks: Vec<String> = (3..=4).map(rbl_db::fixture::track_id).collect();
+        put(&search.join("a/track003.mp3"), b"three");
+        let before: Vec<_> = tracks.iter().map(|t| link_of(&app, t)).collect();
+
+        let report = run(auto_relocate(app.handle().clone(), state(), options.clone(), Some(tracks.clone()))).unwrap();
+        assert_eq!((report.relocated, report.unresolved, report.copied, report.copy_failed), (1, 1, 1, 0));
+        let copy = copies.join("track003.mp3");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"three");
+        assert!(search.join("a/track003.mp3").is_file(), "the found file stays");
+        let after = link_of(&app, &tracks[0]);
+        assert_eq!(after.0, Some(copy.to_string_lossy().into_owned()), "the track points at the copy");
+        assert_eq!(after.2, Some(rbl_db::file_id::column(&copy)));
+
+        run(crate::commands::undo_edit(app.handle().clone(), state())).unwrap();
+        assert_eq!(link_of(&app, &tracks[0]), before[0]);
+        assert!(copy.is_file(), "Undo leaves the copy");
+    }
+
+    #[test]
+    fn a_copy_folder_that_cannot_be_made_refuses_the_run_before_anything_is_searched() {
+        let (dir, app) = app_over_fixture();
+        let state = || app.state::<Arc<AppState>>();
+        let search = dir.path().join("search");
+        put(&search.join("track003.mp3"), b"three");
+        let blocker = dir.path().join("blocker");
+        put(&blocker, b"a file, not a folder");
+        let mut options = RelocateSearch { folders: vec![search.to_string_lossy().into_owned()], ..RelocateSearch::default() };
+        options.copy_to = Some(blocker.join("inside").to_string_lossy().into_owned());
+        let tracks = vec![rbl_db::fixture::track_id(3)];
+        let before = link_of(&app, &tracks[0]);
+        let error = run(auto_relocate(app.handle().clone(), state(), options, Some(tracks.clone()))).unwrap_err();
+        assert!(error.message.contains("relocated copies"), "{error}");
+        assert_eq!(link_of(&app, &tracks[0]), before);
+    }
+
 }

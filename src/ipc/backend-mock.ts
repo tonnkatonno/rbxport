@@ -3383,7 +3383,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const gone = all.filter((row) => row.missing === true && (tracks === null || tracks.includes(row.id)));
       const found = searched ? gone.filter((_, at) => at % 2 === 0) : [];
       if (found.length > 0) await recordRelocation(found);
-      return { relocated: found.length, unresolved: gone.length - found.length, inCollection: [], inCollectionTotal: 0 };
+      const copied = search.copyTo ? found.length : 0;
+      return { relocated: found.length, unresolved: gone.length - found.length, inCollection: [], inCollectionTotal: 0, copied, copyFailed: 0, copyErrors: [] };
     },
     // No dialogs in a browser: the folder is a fixed one, so the search
     // folders list can be driven end to end.

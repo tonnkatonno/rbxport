@@ -172,7 +172,7 @@ describe("autoRelocated", () => {
   const t = (text: string, values?: Readonly<Record<string, string | number>>) =>
     text.replace(/\{(\w+)\}/g, (_, key: string) => String(values?.[key] ?? ""));
   const report = (over: Partial<RelocateReport>): RelocateReport =>
-    ({ relocated: 0, unresolved: 0, inCollection: [], inCollectionTotal: 0, ...over });
+    ({ relocated: 0, unresolved: 0, inCollection: [], inCollectionTotal: 0, copied: 0, copyFailed: 0, copyErrors: [], ...over });
 
   it("lists files the collection already has under rekordbox's title, then says what moved", async () => {
     const told: [string, string][] = [];
@@ -197,5 +197,19 @@ describe("autoRelocated", () => {
     const said = await autoRelocated(report({ relocated: 3 }), { tell: () => { asked = true; return Promise.resolve(); } }, t);
     expect(asked).toBe(false);
     expect(said).toBe("3 relocated.");
+  });
+
+  it("says how many files went to the copy folder, and lists the ones that did not", async () => {
+    const told: [string, string][] = [];
+    const tell = (message: string, title: string) => { told.push([message, title]); return Promise.resolve(); };
+    const said = await autoRelocated(
+      report({ relocated: 3, unresolved: 1, copied: 3, copyFailed: 2, copyErrors: ["/d/a.mp3: gone"] }), { tell }, t,
+    );
+    expect(told).toEqual([["/d/a.mp3: gone\nand more...", "Files that could not be copied"]]);
+    expect(said).toBe("3 relocated, 1 not found in the search folders. 3 copied to the relocate folder. 2 could not be copied.");
+  });
+
+  it("says nothing of copies when none were made", async () => {
+    expect(await autoRelocated(report({ relocated: 1 }), { tell: () => Promise.resolve() }, t)).toBe("1 relocated.");
   });
 });

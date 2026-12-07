@@ -102,7 +102,7 @@ test("Auto Relocate searches Music, Movies and Desktop by default", async ({ pag
   await manager.getByRole("button", { name: "Auto Relocate" }).click();
   await expect(manager).toContainText("143 Track");
   const searched = await page.evaluate(() => (window as unknown as { __relocateSearch: unknown[] }).__relocateSearch);
-  expect(searched).toEqual([{ folders: [], music: true, video: true, desktop: true }]);
+  expect(searched).toEqual([{ folders: [], music: true, video: true, desktop: true, copyTo: null }]);
 });
 
 test("Relocate over several tracks asks for the first file, then finds the rest from its location", async ({ page }) => {
@@ -189,7 +189,7 @@ test("the Missing File Manager lists every missing track and relocates them", as
   await expect(manager).toContainText("143 Track");
   await expect(manager).toContainText("143 relocated, 143 not found in the search folders.");
   expect(await page.evaluate(() => (window as unknown as { __relocateSearch: unknown[] }).__relocateSearch))
-    .toEqual([{ folders: [], music: true, video: true, desktop: true }]);
+    .toEqual([{ folders: [], music: true, video: true, desktop: true, copyTo: null }]);
 
   // One row, then Delete: rekordbox's question, then only that one goes.
   await grid.getByRole("row").nth(1).click();

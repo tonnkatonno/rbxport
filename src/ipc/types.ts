@@ -1974,6 +1974,11 @@ export interface RelocateSearch {
   music: boolean;
   video: boolean;
   desktop: boolean;
+  /**
+   * Fork: a folder to copy each found file into, the track then pointing at
+   * the copy; null points the track at the file where it was found.
+   */
+  copyTo: string | null;
 }
 
 /** What an automatic relocate did. */
@@ -1989,6 +1994,12 @@ export interface RelocateReport {
   inCollection: string[];
   /** How many such files there were in all. */
   inCollectionTotal: number;
+  /** Fork: files copied into the copy folder (0 without one). */
+  copied: number;
+  /** Fork: files that could not be copied; their tracks stay missing. */
+  copyFailed: number;
+  /** Fork: one line each for the first of those, the file and why. */
+  copyErrors: string[];
 }
 
 /** A track whose audio file is no longer where the library says. */

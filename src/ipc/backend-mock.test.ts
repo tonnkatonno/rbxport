@@ -584,7 +584,7 @@ describe("mock Relocate Undo (#502)", () => {
   it("undoes an Auto Relocate run as one step", async () => {
     const backend = backendWithMissing();
     const missing = await missingIds(backend);
-    const report = await backend.autoRelocate({ folders: ["/x"], music: false, video: false, desktop: false }, null);
+    const report = await backend.autoRelocate({ folders: ["/x"], music: false, video: false, desktop: false, copyTo: null }, null);
     expect(report.relocated).toBe(2);
     const history = await backend.edits.undoEdit();
     expect(history).toMatchObject({ canUndo: false, redoLabel: "Relocate" });

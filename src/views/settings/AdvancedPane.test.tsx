@@ -266,7 +266,7 @@ describe("Auto Relocate Search Folders", () => {
   const box = (label: string) =>
     [...host.querySelectorAll<HTMLLabelElement>("label")]
       .find((row) => row.textContent === label)?.querySelector<HTMLInputElement>('input[type="checkbox"]');
-  const click = async (element: HTMLElement | undefined) => {
+  const click = async (element: HTMLElement | null | undefined) => {
     if (!element) throw new Error("control missing");
     await act(async () => { element.click(); for (let i = 0; i < 4; i++) await Promise.resolve(); });
   };
@@ -312,5 +312,35 @@ describe("Auto Relocate Search Folders", () => {
     await click(button("Add folder…"));
     expect(host.textContent).toContain("The folder picker is not available.");
     expect(update).not.toHaveBeenCalled();
+  });
+
+  it("copies found files only once a folder is chosen: ticking the box asks for it, cancelling keeps it off", async () => {
+    const pickFolder = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("/media/ton/ADAT/NEW");
+    await mountSearch([], pickFolder);
+    expect(box("Copy found files to a folder")?.checked).toBe(false);
+    expect(host.textContent).toContain("No folder chosen");
+    await click(box("Copy found files to a folder"));
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(update).not.toHaveBeenCalled();
+    await click(box("Copy found files to a folder"));
+    expect(update).toHaveBeenCalledWith("advanced", { relocateCopyTo: "/media/ton/ADAT/NEW", relocateCopy: true });
+  });
+
+  it("shows the copy folder, turns copying on or off without asking again, and Choose folder only changes the folder", async () => {
+    const pickFolder = vi.fn().mockResolvedValue("/other/copies");
+    await mountSearch([], pickFolder, { relocateCopy: false, relocateCopyTo: "/media/ton/ADAT/NEW" });
+    expect(host.textContent).toContain("/media/ton/ADAT/NEW");
+    await click(box("Copy found files to a folder"));
+    expect(pickFolder).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith("advanced", { relocateCopy: true });
+    await click(button("Choose folder…"));
+    expect(update).toHaveBeenLastCalledWith("advanced", { relocateCopyTo: "/other/copies" });
+  });
+
+  it("turns copying off from a ticked box", async () => {
+    await mountSearch([], vi.fn(), { relocateCopy: true, relocateCopyTo: "/media/ton/ADAT/NEW" });
+    expect(box("Copy found files to a folder")?.checked).toBe(true);
+    await click(box("Copy found files to a folder"));
+    expect(update).toHaveBeenCalledWith("advanced", { relocateCopy: false });
   });
 });

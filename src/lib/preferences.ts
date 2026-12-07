@@ -280,6 +280,14 @@ export interface AdvancedPreferences {
   relocateDesktop: boolean;
   relocateUserFolders: boolean;
   /**
+   * Fork: Auto Relocate copies each file it finds into `relocateCopyTo` and
+   * points the track at the copy, so a slow or remote search folder (a mounted
+   * cloud drive, say) is only read once. Off by default, as rekordbox has no
+   * such box; the tracks then point at the files where they were found.
+   */
+  relocateCopy: boolean;
+  relocateCopyTo: string;
+  /**
    * Browse › My Tag › Add "My Tag" to the "Comments" (#605): a track's My
    * Tags are written after its comment in a slash-star block
    * (`Comment /* Peak / Warm-up`, then a closing star-slash), as rekordbox's
@@ -421,6 +429,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
     relocateVideo: true,
     relocateDesktop: true,
     relocateUserFolders: false,
+    relocateCopy: false,
+    relocateCopyTo: "",
     myTagComments: false,
     protectLibrary: true,
     doubleClickToEdit: false,
@@ -607,6 +617,8 @@ export function sanitisePreferences(value: unknown): Preferences {
         advanced.relocateUserFolders,
         strings(advanced.relocateFolders).length > 0 || d.advanced.relocateUserFolders,
       ),
+      relocateCopy: bool(advanced.relocateCopy, d.advanced.relocateCopy),
+      relocateCopyTo: typeof advanced.relocateCopyTo === "string" ? advanced.relocateCopyTo.trim() : d.advanced.relocateCopyTo,
       recordHistory: bool(advanced.recordHistory, d.advanced.recordHistory),
       // Out of range is the default, as rekordbox reads a stored value.
       playbackTime: typeof advanced.playbackTime === "number" && Number.isInteger(advanced.playbackTime) &&

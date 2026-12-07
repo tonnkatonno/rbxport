@@ -162,6 +162,15 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ advanced: { relocateFolders: ["/a"] } }).advanced.relocateUserFolders).toBe(true);
   });
 
+  it("copies what Auto Relocate finds only once asked to, into a folder that is kept trimmed", () => {
+    const fresh = sanitisePreferences({ advanced: {} }).advanced;
+    expect([fresh.relocateCopy, fresh.relocateCopyTo]).toEqual([false, ""]);
+    const kept = sanitisePreferences({ advanced: { relocateCopy: true, relocateCopyTo: "  /music/new  " } }).advanced;
+    expect([kept.relocateCopy, kept.relocateCopyTo]).toEqual([true, "/music/new"]);
+    const junk = sanitisePreferences({ advanced: { relocateCopy: "yes", relocateCopyTo: 7 } }).advanced;
+    expect([junk.relocateCopy, junk.relocateCopyTo]).toEqual([false, ""]);
+  });
+
   it("checks for updates unless the store plainly says not to", () => {
     // A store written before the switch existed has no such key.
     expect(sanitisePreferences({ advanced: {} }).advanced.checkUpdates).toBe(true);

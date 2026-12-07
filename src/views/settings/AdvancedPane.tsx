@@ -76,6 +76,22 @@ export function AdvancedPane({ tab, summary }: {
     }
   };
 
+  /**
+   * Fork: picks the folder Auto Relocate copies found files into. Cancelling
+   * the picker changes nothing, so ticking the box without a folder stays off.
+   */
+  const chooseCopyFolder = async (tick: boolean) => {
+    setRelocateFailure(null);
+    try {
+      const backend = await getBackend();
+      const picked = await backend.pickFolder("Choose the folder Auto Relocate copies found files into");
+      if (!picked) return;
+      set({ relocateCopyTo: picked, ...(tick ? { relocateCopy: true } : {}) });
+    } catch (error) {
+      setRelocateFailure(errorMessage(error));
+    }
+  };
+
   const setLibraryProtection = async (protectLibrary: boolean) => {
     if (protectLibrary) {
       set({ protectLibrary: true });
@@ -330,6 +346,25 @@ export function AdvancedPane({ tab, summary }: {
         <Note>
           Auto Relocate looks for a missing track&apos;s file name in these folders and all their subfolders. The first
           folder that holds a file of that name decides, and in it the first such file is taken.
+        </Note>
+        <Checkbox
+          label="Copy found files to a folder"
+          checked={advanced.relocateCopy}
+          onChange={(on) => {
+            if (!on) set({ relocateCopy: false });
+            else if (advanced.relocateCopyTo === "") void chooseCopyFolder(true);
+            else set({ relocateCopy: true });
+          }}
+        />
+        <div className={styles.folderRow} data-dim={!advanced.relocateCopy || undefined}>
+          <span title={advanced.relocateCopyTo}>{advanced.relocateCopyTo || "No folder chosen"}</span>
+          <Button onClick={() => void chooseCopyFolder(false)}>Choose folder…</Button>
+        </div>
+        <Note>
+          With this on, Auto Relocate copies each file it finds into that folder and points the track at the copy, so
+          the original (on a network share or a mounted cloud drive, say) is read once. A file that is already in the
+          folder is used as it is; a different file of the same name gets a number added, and nothing in the folder is
+          ever replaced. Undo points the tracks back and leaves the copies where they are.
         </Note>
       </Section>
       {/* Last, as in rekordbox, under the external-drive settings. */}
