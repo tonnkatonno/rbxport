@@ -240,3 +240,77 @@ describe("Database management", () => {
     expect(select!.value).toBe(local.masterDb);
   });
 });
+
+describe("Auto Relocate Search Folders", () => {
+  async function mountSearch(folders: string[], pickFolder = vi.fn(), advanced: Record<string, unknown> = {}) {
+    __setBackend({
+      listBackups,
+      findDuplicates: vi.fn(),
+      databaseDrives: vi.fn().mockResolvedValue([]),
+      pickFolder,
+    } as unknown as Backend);
+    const preferences = {
+      ...DEFAULT_PREFERENCES,
+      advanced: { ...DEFAULT_PREFERENCES.advanced, relocateFolders: folders, ...advanced },
+    };
+    act(() => root.render(
+      <PreferencesProvider value={{ preferences, update, reset: vi.fn() }}>
+        <AdvancedPane tab="database" summary={{ trackCount: 1, playlistCount: 1, dbVersion: "6000", readOnly: false } as never} />
+      </PreferencesProvider>,
+    ));
+    await act(async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); });
+  }
+
+  const button = (label: string) =>
+    [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label);
+  const box = (label: string) =>
+    [...host.querySelectorAll<HTMLLabelElement>("label")]
+      .find((row) => row.textContent === label)?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  const click = async (element: HTMLElement | undefined) => {
+    if (!element) throw new Error("control missing");
+    await act(async () => { element.click(); for (let i = 0; i < 4; i++) await Promise.resolve(); });
+  };
+
+  it("shows the four boxes as stored: Music, Movies and Desktop on, Specified user folders off", async () => {
+    await mountSearch([]);
+    expect(host.textContent).toContain("Auto Relocate Search Folders");
+    expect(box("Specified user folders")?.checked).toBe(false);
+    expect(box("Music folder")?.checked).toBe(true);
+    expect(box("Movies folder")?.checked).toBe(true);
+    expect(box("Desktop")?.checked).toBe(true);
+  });
+
+  it("lists the stored folders, each with a Remove that takes only that folder out", async () => {
+    await mountSearch(["/media/ton/ADAT/MUSIC", "/media/ton/ADAT/ATMENTES"], vi.fn(), { relocateUserFolders: true });
+    expect(host.textContent).toContain("/media/ton/ADAT/MUSIC");
+    expect(host.textContent).toContain("/media/ton/ADAT/ATMENTES");
+    await click(button("Remove"));
+    expect(update).toHaveBeenCalledWith("advanced", { relocateFolders: ["/media/ton/ADAT/ATMENTES"] });
+  });
+
+  it("adds the chosen folder and ticks Specified user folders so it takes effect at once", async () => {
+    const pickFolder = vi.fn().mockResolvedValue("/media/ton/ADAT");
+    await mountSearch(["/other"], pickFolder);
+    await click(button("Add folder…"));
+    expect(pickFolder).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith("advanced", { relocateFolders: ["/other", "/media/ton/ADAT"], relocateUserFolders: true });
+  });
+
+  it("changes nothing when the picker is cancelled, and does not list a folder twice", async () => {
+    const pickFolder = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce("/other");
+    await mountSearch(["/other"], pickFolder);
+    await click(button("Add folder…"));
+    expect(update).not.toHaveBeenCalled();
+    await click(button("Add folder…"));
+    expect(update).toHaveBeenCalledWith("advanced", { relocateUserFolders: true });
+    expect(update).not.toHaveBeenCalledWith("advanced", expect.objectContaining({ relocateFolders: expect.anything() }));
+  });
+
+  it("says why when the picker fails", async () => {
+    const pickFolder = vi.fn().mockRejectedValue({ kind: "internal", message: "The folder picker is not available." });
+    await mountSearch([], pickFolder);
+    await click(button("Add folder…"));
+    expect(host.textContent).toContain("The folder picker is not available.");
+    expect(update).not.toHaveBeenCalled();
+  });
+});

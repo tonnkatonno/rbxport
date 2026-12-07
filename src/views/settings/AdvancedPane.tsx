@@ -7,9 +7,11 @@
  * My Tag, Library Protection, Edit Library and the Playback time setting.
  * Others holds BEAT/BPM SYNC, the quantize beat value and play history.
  *
- * Not here: Auto Relocate Search Folders and Duplicates (hidden; Auto
- * Relocate searches the stored folders, Music, Movies and Desktop by
- * default), iTunes and rekordbox xml (neither is read), Auto Export and
+ * Database also holds Auto Relocate Search Folders (a fork addition: the
+ * stored preferences and the search already existed, only the controls were
+ * missing, so the folders could not be chosen).
+ *
+ * Not here: Duplicates (hidden), iTunes and rekordbox xml (neither is read), Auto Export and
  * Database management's Move Database (neither is built), colour names, display
  * speed, the long-press menu and the Tag List (none exist here), the
  * export name (link export is not built), hot cue GATE, loop export,
@@ -24,7 +26,7 @@ import { errorMessage } from "@/lib/errorMessage";
 import { PLAYBACK_TIME, QUANTIZE_BEATS } from "@/lib/preferences";
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
-import { Button, Note, Radios, Section, Select, Slider, Sub, Toggle } from "./controls";
+import { Button, Checkbox, Note, Radios, Section, Select, Slider, Sub, Toggle } from "./controls";
 
 export type AdvancedTab = "database" | "browse" | "others";
 
@@ -46,11 +48,33 @@ export function AdvancedPane({ tab, summary }: {
   const [writingMyTags, setWritingMyTags] = useState(false);
   const [myTagFailure, setMyTagFailure] = useState<string | null>(null);
   const [unlockWarning, setUnlockWarning] = useState(false);
+  const [relocateFailure, setRelocateFailure] = useState<string | null>(null);
   const warningDialog = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (unlockWarning) warningDialog.current?.focus();
   }, [unlockWarning]);
+
+  /**
+   * Adds a folder Auto Relocate searches. Choosing one also ticks Specified
+   * user folders, so it takes effect at once; a folder already listed is not
+   * added twice, and cancelling the picker changes nothing.
+   */
+  const addRelocateFolder = async () => {
+    setRelocateFailure(null);
+    try {
+      const backend = await getBackend();
+      const picked = await backend.pickFolder("Add a folder for Auto Relocate to search");
+      if (!picked) return;
+      if (advanced.relocateFolders.includes(picked)) {
+        set({ relocateUserFolders: true });
+        return;
+      }
+      set({ relocateFolders: [...advanced.relocateFolders, picked], relocateUserFolders: true });
+    } catch (error) {
+      setRelocateFailure(errorMessage(error));
+    }
+  };
 
   const setLibraryProtection = async (protectLibrary: boolean) => {
     if (protectLibrary) {
@@ -269,6 +293,44 @@ export function AdvancedPane({ tab, summary }: {
                 : "Available"}
           </dd>
         </dl>
+      </Section>
+      <Section title="Auto Relocate Search Folders">
+        <Checkbox
+          label="Specified user folders"
+          checked={advanced.relocateUserFolders}
+          onChange={(on) => set({ relocateUserFolders: on })}
+        />
+        {advanced.relocateFolders.map((folder) => (
+          <div key={folder} className={styles.folderRow} data-dim={!advanced.relocateUserFolders || undefined}>
+            <span title={folder}>{folder}</span>
+            <Button onClick={() => set({ relocateFolders: advanced.relocateFolders.filter((f) => f !== folder) })}>
+              Remove
+            </Button>
+          </div>
+        ))}
+        <div className={styles.folderRow}>
+          <Button onClick={() => void addRelocateFolder()}>Add folder…</Button>
+        </div>
+        {relocateFailure ? <Note failed>{relocateFailure}</Note> : null}
+        <Checkbox
+          label="Music folder"
+          checked={advanced.relocateMusic}
+          onChange={(on) => set({ relocateMusic: on })}
+        />
+        <Checkbox
+          label="Movies folder"
+          checked={advanced.relocateVideo}
+          onChange={(on) => set({ relocateVideo: on })}
+        />
+        <Checkbox
+          label="Desktop"
+          checked={advanced.relocateDesktop}
+          onChange={(on) => set({ relocateDesktop: on })}
+        />
+        <Note>
+          Auto Relocate looks for a missing track&apos;s file name in these folders and all their subfolders. The first
+          folder that holds a file of that name decides, and in it the first such file is taken.
+        </Note>
       </Section>
       {/* Last, as in rekordbox, under the external-drive settings. */}
       <DatabaseManagementSection readOnly={summary?.readOnly ?? false} />

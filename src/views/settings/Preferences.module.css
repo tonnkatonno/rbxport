@@ -759,3 +759,20 @@ button.keyBadge:hover { background: var(--c-button-hover, var(--c-raised)); }
 .linkKeySort { border: 0; padding: 0; margin: 24px 0; }
 .linkKeySort legend { font-weight: 700; margin-bottom: 10px; }
 .linkKeySort label { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+
+/* A folder in a list of folders (Auto Relocate Search Folders): the path, then its button. */
+.folderRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--s-pref-row-pitch);
+  margin-left: calc(var(--s-pref-nest-inset) - var(--s-pref-section-pad-x));
+}
+.folderRow span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.folderRow[data-dim] { color: var(--c-device-disabled); }
