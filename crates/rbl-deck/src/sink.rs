@@ -207,7 +207,8 @@ pub struct AudioDevice {
     pub name: String,
 }
 
-/// Every output the default host offers.
+/// Every output worth offering from the default host: all of them, except on
+/// Linux behind a sound server (see `behind_a_sound_server`).
 ///
 /// A device that will not give an id is skipped: it cannot be stored, so
 /// offering it would be offering a choice that does not survive a restart.
@@ -215,11 +216,35 @@ pub struct AudioDevice {
 pub fn output_devices() -> Vec<AudioDevice> {
     let host = cpal::default_host();
     let Ok(devices) = host.output_devices() else { return Vec::new() };
-    devices
+    let devices = devices
         .filter_map(|device| {
             let id = device.id().ok()?;
             Some(AudioDevice { id: id.to_string(), name: device.to_string() })
         })
+        .collect();
+    #[cfg(target_os = "linux")]
+    let devices = behind_a_sound_server(devices);
+    devices
+}
+
+/// ALSA lists every PCM it knows of: converter plugins, a null sink, and a
+/// dozen aliases per card. With `PipeWire` or `PulseAudio` running, the server
+/// holds the cards, so opening one directly fails or is silent. What is left
+/// to choose is the server, and ALSA's default, which goes to it. Which
+/// speakers that means is the system's volume control's business.
+///
+/// Without a server entry the list is returned as it came.
+#[cfg(target_os = "linux")]
+fn behind_a_sound_server(devices: Vec<AudioDevice>) -> Vec<AudioDevice> {
+    const SERVERS: [&str; 2] = ["alsa:pipewire", "alsa:pulse"];
+    let is_server = |device: &AudioDevice| SERVERS.contains(&device.id.as_str());
+    if !devices.iter().any(is_server) {
+        return devices;
+    }
+    devices
+        .into_iter()
+        // The default stays: the picker names "System default" after it.
+        .filter(|device| is_server(device) || device.id == "alsa:default")
         .collect()
 }
 
@@ -452,5 +477,24 @@ mod tests {
         assert_eq!(sink.pull(4), vec![0.0; 8]);
         sink.start().expect("start");
         assert_eq!(sink.pull(4), vec![0.5; 8]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn listed(ids: &[&str]) -> Vec<AudioDevice> {
+        ids.iter().map(|id| AudioDevice { id: (*id).into(), name: (*id).into() }).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn behind_a_sound_server_only_it_and_the_default_are_offered() {
+        let all = listed(&["alsa:null", "alsa:pipewire", "alsa:default", "alsa:front:CARD=PCH", "alsa:hw:CARD=2,DEV=0"]);
+        assert_eq!(behind_a_sound_server(all), listed(&["alsa:pipewire", "alsa:default"]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_a_sound_server_every_card_is_offered() {
+        let all = listed(&["alsa:default", "alsa:front:CARD=PCH", "alsa:hw:CARD=2,DEV=0"]);
+        assert_eq!(behind_a_sound_server(all.clone()), all);
     }
 }
