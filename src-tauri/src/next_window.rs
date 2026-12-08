@@ -275,18 +275,31 @@ pub async fn create_playlist_with_tracks<R: tauri::Runtime>(
     name: String,
     tracks: Vec<String>,
 ) -> AppResult<u32> {
-    create_playlist_made(app, state, name, tracks, false).await.map(|(generation, _)| generation)
+    create_playlist_made(app, state, name, tracks, false, PlaylistPlace::Root).await.map(|(generation, _, _)| generation)
 }
 
-/// [`create_playlist_with_tracks`] that also says which playlist it made: the local API answers with the id.
-/// `allow_duplicates` keeps a track that is asked for more than once (the searcher's separator row between double pairs).
+/// Where [`create_playlist_made`] puts the new playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlaylistPlace {
+    /// The top level.
+    Root,
+    /// Inside the folder with this id.
+    Folder(String),
+    /// Inside a new top-level folder of this name, made by the same edit.
+    NewFolder(String),
+}
+
+/// [`create_playlist_with_tracks`] that also says which playlist it made (and in which folder): the local API answers with
+/// the ids. `allow_duplicates` keeps a track that is asked for more than once (the searcher's separator row between double
+/// pairs).
 pub(crate) async fn create_playlist_made<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     name: String,
     tracks: Vec<String>,
     allow_duplicates: bool,
-) -> AppResult<(u32, String)> {
+    place: PlaylistPlace,
+) -> AppResult<(u32, String, Option<String>)> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::new(ErrorKind::Malformed, "Give the playlist a name."));
@@ -294,15 +307,20 @@ pub(crate) async fn create_playlist_made<R: tauri::Runtime>(
     if tracks.is_empty() {
         return Err(AppError::new(ErrorKind::Malformed, "There are no tracks to put in the playlist."));
     }
-    let made = Arc::new(parking_lot::Mutex::new(None::<String>));
+    let made = Arc::new(parking_lot::Mutex::new(None::<(String, Option<String>)>));
     let kept = Arc::clone(&made);
     let generation = edit(app, state, "create_playlist_with_tracks", Touched::Playlists, move |w| {
-        let id = w.create_playlist(&name, rbl_db::write::ROOT)?;
+        let folder = match place {
+            PlaylistPlace::Root => None,
+            PlaylistPlace::Folder(id) => Some(id),
+            PlaylistPlace::NewFolder(folder) => Some(w.create_folder(&folder, rbl_db::write::ROOT)?),
+        };
+        let id = w.create_playlist(&name, folder.as_deref().unwrap_or(rbl_db::write::ROOT))?;
         w.add_tracks_allowing(&id, &tracks, allow_duplicates)?;
-        *kept.lock() = Some(id);
+        *kept.lock() = Some((id, folder));
         Ok(())
     })
     .await?;
-    let id = made.lock().take().ok_or_else(|| AppError::internal("the id of the new playlist was not kept"))?;
-    Ok((generation, id))
+    let (id, folder) = made.lock().take().ok_or_else(|| AppError::internal("the id of the new playlist was not kept"))?;
+    Ok((generation, id, folder))
 }

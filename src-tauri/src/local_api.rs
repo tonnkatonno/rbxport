@@ -15,13 +15,17 @@
 //!
 //! Routes (JSON in and out):
 //!
-//! - `GET  /v1/status`
+//! - `GET  /v1/status`: includes `features`, the optional parts of this API a client has to ask about first
+//!   (`playlist_folders`: `POST /v1/playlists` takes `folder`; a build without it would ignore the field).
 //! - `GET  /v1/playlists`: every playlist, folder and intelligent playlist, with its parent and track count.
 //! - `GET  /v1/playlists/{id}`: one playlist with its tracks in order (`id`, `title`).
 //! - `POST /v1/playlists/{id}/tracks` with `{"tracks": ["<content id>", ...], "allow_duplicates": false}`.
 //! - `POST /v1/playlists` with `{"name": "...", "tracks": ["<content id>", ...]}`: a new top-level playlist holding the tracks in
 //!   order, as one edit. Answers with its `id`. A name already taken is refused (409).
 //!   `"allow_duplicates": true` keeps a track listed more than once.
+//!   `"folder": "..."` puts it into that top-level folder instead, made by the same edit when there is none; the name then has
+//!   to be free inside the folder (409), and a top-level playlist called like the folder is refused (409). The answer adds
+//!   `folder` and `folder_id`.
 //! - `DELETE /v1/playlists/{id}`: deletes one plain playlist (never a folder or an intelligent playlist), the same recorded edit as
 //!   the interface's Delete Playlist, so Undo brings it back. Its tracks stay in the collection.
 //! - `POST /v1/tracks/{id}/grid` with `{"edits": [{"kind": "tempo", "bpmX100": 17400, "anchorMs": 1294}, {"kind": "nudge", "ms": -180}]}`,
@@ -43,6 +47,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
+use crate::next_window::PlaylistPlace;
 use crate::state::AppState;
 
 /// Names the port; the API is off without it.
@@ -51,6 +56,9 @@ pub const PORT_ENV: &str = "RBXPORT_API_PORT";
 pub const WRITE_ENV: &str = "RBXPORT_API_WRITE";
 /// Where the token is written.
 pub const TOKEN_FILE_ENV: &str = "RBXPORT_API_TOKEN_FILE";
+
+/// What a client has to know about before it relies on it: see `GET /v1/status`.
+const FEATURES: &[&str] = &["playlist_folders"];
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
@@ -261,6 +269,7 @@ fn status(state: &AppState, allow_write: bool) -> Reply {
             "tracks": library.as_ref().map(|l| l.len()),
             "playlists": library.as_ref().map(|l| l.playlists().ids.len()),
             "writes": allow_write,
+            "features": FEATURES,
         }),
     )
 }
@@ -338,12 +347,56 @@ fn parse_new_playlist(body: &[u8]) -> Result<(String, Vec<String>), String> {
     Ok((name.to_owned(), ids))
 }
 
-fn create_playlist(app: &AppHandle, state: &AppState, body: &[u8], allow_write: bool) -> Reply {
+/// The optional `"folder"` of `POST /v1/playlists`: a top-level folder's name, as strict as a playlist name. Absent or null: none.
+fn parse_folder(body: &[u8]) -> Result<Option<String>, String> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON".to_owned())?;
+    match parsed.get("folder") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => match value.as_str().map(str::trim) {
+            Some(name) if !name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control) => Ok(Some(name.to_owned())),
+            _ => Err("\"folder\" must be 1 to 200 characters, with no control characters".to_owned()),
+        },
+    }
+}
+
+/// Where a new playlist called `name` may go: the top level, or the top-level folder `folder`. The library does not refuse a
+/// second playlist with the same name, and a retried request would silently make a copy: that is refused here.
+fn place_for(p: &rbl_index::Playlists, name: &str, folder: Option<&str>) -> Result<PlaylistPlace, String> {
+    let parent_of = |i: usize| p.parent.get(i).and_then(|&x| p.ids.get(x as usize)).copied();
+    let called = |i: usize, wanted: &str| p.names.get(i).trim().eq_ignore_ascii_case(wanted);
+    let top_level = |wanted: &str| (0..p.ids.len()).filter(|&i| parent_of(i).is_none() && called(i, wanted)).collect::<Vec<_>>();
+    let Some(folder) = folder else {
+        return if top_level(name).is_empty() {
+            Ok(PlaylistPlace::Root)
+        } else {
+            Err(format!("a top-level playlist called \"{name}\" already exists"))
+        };
+    };
+    let found = top_level(folder);
+    let Some(&f) = found.iter().find(|&&i| p.attribute.get(i).copied() == Some(rbl_index::ATTRIBUTE_FOLDER)) else {
+        return if found.is_empty() {
+            Ok(PlaylistPlace::NewFolder(folder.to_owned()))
+        } else {
+            Err(format!("\"{folder}\" is a top-level playlist, not a folder"))
+        };
+    };
+    let id = p.ids[f];
+    if (0..p.ids.len()).any(|i| parent_of(i) == Some(id) && called(i, name)) {
+        return Err(format!("a playlist called \"{name}\" already exists in \"{folder}\""));
+    }
+    Ok(PlaylistPlace::Folder(id.to_string()))
+}
+
+fn create_playlist<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, body: &[u8], allow_write: bool) -> Reply {
     if !allow_write {
         return fail(403, format!("writes are off; start rbxport with {WRITE_ENV}=1"));
     }
     let (name, ids) = match parse_new_playlist(body) {
         Ok(parsed) => parsed,
+        Err(message) => return fail(400, message),
+    };
+    let folder = match parse_folder(body) {
+        Ok(folder) => folder,
         Err(message) => return fail(400, message),
     };
     let allow_duplicates = serde_json::from_slice::<Value>(body).ok().and_then(|v| v.get("allow_duplicates").and_then(Value::as_bool)).unwrap_or(false);
@@ -355,21 +408,21 @@ fn create_playlist(app: &AppHandle, state: &AppState, body: &[u8], allow_write: 
     if !unknown.is_empty() {
         return (404, json!({ "error": "unknown track ids", "unknown": unknown }));
     }
-    // The library does not refuse a second playlist with the same name, and a retried request would silently make a copy: refuse it here.
-    {
-        let p = library.playlists();
-        let taken = (0..p.ids.len()).any(|i| {
-            let top_level = p.parent.get(i).and_then(|&x| p.ids.get(x as usize)).is_none();
-            top_level && p.names.get(i).trim().eq_ignore_ascii_case(&name)
-        });
-        if taken {
-            return fail(409, format!("a top-level playlist called \"{name}\" already exists"));
-        }
-    }
-    match tauri::async_runtime::block_on(crate::next_window::create_playlist_made(app.clone(), app.state(), name.clone(), ids.clone(), allow_duplicates)) {
-        Ok((_generation, id)) => {
+    let place = match place_for(&library.playlists(), &name, folder.as_deref()) {
+        Ok(place) => place,
+        Err(message) => return fail(409, message),
+    };
+    let made = tauri::async_runtime::block_on(crate::next_window::create_playlist_made(
+        app.clone(), app.state(), name.clone(), ids.clone(), allow_duplicates, place));
+    match made {
+        Ok((_generation, id, folder_id)) => {
             tracing::info!(playlist = %id, tracks = ids.len(), "local API created a playlist");
-            (200, json!({ "ok": true, "id": id, "name": name, "tracks": ids.len() }))
+            let mut reply = json!({ "ok": true, "id": id, "name": name, "tracks": ids.len() });
+            if let (Some(folder), Some(folder_id)) = (folder, folder_id) {
+                reply["folder"] = folder.into();
+                reply["folder_id"] = folder_id.into();
+            }
+            (200, reply)
         }
         Err(e) => (409, json!({ "error": e.message })),
     }
@@ -680,7 +733,9 @@ mod tests {
 
     #[test]
     fn an_import_needs_an_absolute_path() {
-        assert!(parse_import(br#"{"path": "C:/Music/x.flac"}"#).is_ok());
+        // What is absolute depends on the platform: a drive letter on Windows, a leading slash elsewhere.
+        let absolute: &[u8] = if cfg!(windows) { br#"{"path": "C:/Music/x.flac"}"# } else { br#"{"path": "/music/x.flac"}"# };
+        assert!(parse_import(absolute).is_ok());
         for bad in [&br#"{"path": "x.flac"}"#[..], br#"{"path": ""}"#, br#"{}"#, b"nope"] {
             assert!(parse_import(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
@@ -706,6 +761,87 @@ mod tests {
         assert!(parse_new_playlist(long.as_bytes()).is_err(), "over 200 characters");
         let many = format!(r#"{{"name": "x", "tracks": [{}]}}"#, vec!["1"; 501].join(","));
         assert!(parse_new_playlist(many.as_bytes()).is_err(), "over 500 tracks");
+    }
+
+    #[test]
+    fn the_folder_of_a_new_playlist_is_optional_and_as_strict_as_a_name() {
+        assert_eq!(parse_folder(br#"{"name": "x"}"#).unwrap(), None);
+        assert_eq!(parse_folder(br#"{"folder": null}"#).unwrap(), None);
+        assert_eq!(parse_folder(br#"{"folder": " Like him / her "}"#).unwrap(), Some("Like him / her".to_owned()));
+        for bad in [&br#"{"folder": ""}"#[..], br#"{"folder": "  "}"#, br#"{"folder": 7}"#, br#"{"folder": "a\u0007b"}"#, b"not json"] {
+            assert!(parse_folder(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// A mock app over a fresh fixture library in a folder of its own: nothing here touches a real one.
+    fn app_over_fixture() -> (tempfile::TempDir, tauri::App<tauri::test::MockRuntime>) {
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        crate::backups::create(&state).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        (dir, app)
+    }
+
+    /// `(id, name, parent, kind)` of every node, from the route a client reads them with.
+    fn tree(state: &AppState) -> Vec<(String, String, Option<String>, String)> {
+        let (status, body) = playlists(state);
+        assert_eq!(status, 200);
+        body["playlists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["id"].as_str().unwrap().to_owned(), p["name"].as_str().unwrap().to_owned(),
+                      p["parent"].as_str().map(ToOwned::to_owned), p["kind"].as_str().unwrap().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_playlist_can_go_into_a_top_level_folder_made_on_the_way() {
+        let (_dir, app) = app_over_fixture();
+        let state = app.state::<Arc<AppState>>();
+        let ids: Vec<String> = state.library().unwrap().ids.iter().take(3).map(ToString::to_string).collect();
+        let create = |body: Value| create_playlist(app.handle(), &state, body.to_string().as_bytes(), true);
+
+        let (status, reply) = create(json!({ "name": "Noisia", "folder": "Like him / her", "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["folder"], "Like him / her");
+        let (folder, made) = (reply["folder_id"].as_str().unwrap().to_owned(), reply["id"].as_str().unwrap().to_owned());
+        let nodes = tree(&state);
+        assert!(nodes.contains(&(folder.clone(), "Like him / her".to_owned(), None, "folder".to_owned())), "{nodes:?}");
+        assert!(nodes.contains(&(made.clone(), "Noisia".to_owned(), Some(folder.clone()), "playlist".to_owned())), "{nodes:?}");
+        let (_, shown) = playlist(&state, &made);
+        assert_eq!(shown["tracks"].as_array().unwrap().len(), 3);
+
+        // The next artist goes into the same folder, found by its name whatever the case.
+        let (status, reply) = create(json!({ "name": "Mefjus", "folder": "like him / HER", "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["folder_id"].as_str(), Some(folder.as_str()));
+        assert_eq!(tree(&state).iter().filter(|n| n.3 == "folder").count(), 1);
+
+        // A name taken inside the folder is refused; at the top level the same name is still free.
+        let (status, reply) = create(json!({ "name": "noisia", "folder": "Like him / her", "tracks": ids }));
+        assert_eq!(status, 409, "{reply}");
+        let (status, reply) = create(json!({ "name": "Noisia", "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply.get("folder_id").is_none());
+
+        // A top-level playlist with the folder's name is not a folder: nothing is written.
+        let before = tree(&state).len();
+        let (status, reply) = create(json!({ "name": "x", "folder": "Playlist 1", "tracks": ids }));
+        assert_eq!(status, 409, "{reply}");
+        assert_eq!(tree(&state).len(), before);
+
+        // Without write permission nothing happens.
+        let (status, _) = create_playlist(app.handle(), &state, br#"{"name": "y", "folder": "z", "tracks": ["1"]}"#, false);
+        assert_eq!(status, 403);
+        let (status, reply) = super::status(&state, true);
+        assert_eq!(status, 200);
+        assert_eq!(reply["features"], json!(["playlist_folders"]));
     }
 
     #[test]
