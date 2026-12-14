@@ -26,6 +26,12 @@ The player finds stems by the track's id in `export.pdb`, and a track has one
 only after an export. That is why the stems of a track that is on no USB yet
 wait for its export.
 
+A track loaded over LINK from rbxport gets no stems. The mod looks for them on
+the deck's own USB or SD card, or on another player's (tested by its author in
+an emulator only), and asks a computer for nothing: in the log of a load from
+rbxport the player read the audio file and never looked up `CDJMODS`
+(2026-12-14). There is nothing to serve until the mod looks for it.
+
 Marks are the tracks that get stems wherever they are exported: one track's
 stems take some 200 MB on the USB, so the others are left without. They are
 kept in `stems.json` in the [state directory](backups.md), as

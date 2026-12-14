@@ -171,6 +171,10 @@ vocals and the rest separately, when the USB holds the track's stems. They
 are made on this computer by the stem maker (`stemkeszito`), which has to be
 installed.
 
+Stems do not work over LINK from this computer: the mod looks for them only on
+the player's own USB or SD card, or on another player's. It does not ask a
+computer for them.
+
 Select one track or as many as you like, right-click, and choose **Generate
 Stems**. The status bar shows how far it is and has **Stop**; you can go on
 working meanwhile.
