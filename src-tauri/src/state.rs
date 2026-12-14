@@ -711,11 +711,11 @@ impl AppState {
         self.inner.read().link.as_ref().map(|session| session.status(library.as_deref()))
     }
 
-    /// Tells the running LINK session that the stem bank changed.
-    pub fn link_stems_changed(&self) {
-        if let Some(session) = self.inner.read().link.as_ref() {
-            session.stems_changed();
-        }
+    /// Something about the running LINK session, or asked of it; `None`
+    /// when LINK is off. `ask` runs under this state's lock, so it must ask
+    /// the state for nothing.
+    pub fn with_link<R>(&self, ask: impl FnOnce(&crate::link::Session) -> R) -> Option<R> {
+        self.inner.read().link.as_ref().map(ask)
     }
 
     /// Tells a CDJ on the link to load a track from our library.

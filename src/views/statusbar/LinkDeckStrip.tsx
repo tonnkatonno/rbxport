@@ -220,6 +220,7 @@ function PlayerDeck({
           MASTER
         </span>
         <span className={styles.sync} data-on={player.sync || undefined}>SYNC</span>
+        {player.stems ? <span className={styles.sync} data-on title="Tracks with stems are sent to this player with them.">STEMS</span> : null}
       </div>
       <div className={styles.deckBody}>
         {player.loaded ? (

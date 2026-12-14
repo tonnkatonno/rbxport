@@ -1817,6 +1817,8 @@ export interface LinkPlayer {
   linkCue: boolean;
   /** The player has mounted the library, so a track can be sent to it. */
   mounted: boolean;
+  /** A track that has stems is sent to it with them (docs/reference/stems.md). */
+  stems?: boolean;
 }
 
 export interface LinkStatus {
@@ -1840,6 +1842,8 @@ export interface LinkStatus {
   state: "off" | "waiting" | "joining" | "up" | "down";
   /** The device number the join settled on — 17, or 18 when another rekordbox holds 17. */
   number: number | null;
+  /** Stems over LINK: the player this computer adds to the link for them, or why it could not. */
+  stems?: { player: number | null; problem: string | null };
 }
 
 /** One backup of the library. */

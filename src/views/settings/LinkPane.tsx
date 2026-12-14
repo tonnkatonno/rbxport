@@ -141,6 +141,9 @@ export function LinkPane() {
           {link?.on && link.state === "up" ? (
             <p className={styles.linkHelp}>On your player, open <b>LINK</b> and select <b>rekordbox</b>.</p>
           ) : null}
+          {link?.on && link.stems?.player ? (
+            <p className={styles.linkHelp}>For tracks with their stems, select the USB of player <b>{link.stems.player}</b> instead.</p>
+          ) : null}
         </div>
         {link !== null && !link.on && link.problem ? null : (
           <Button onClick={toggle} disabled={busy || link === null}>
@@ -156,6 +159,9 @@ export function LinkPane() {
           <p className={styles.linkHelp}>{t("Turn on PRO DJ LINK automatically when a player or mixer is detected.")}</p>
         </div>
       </div>
+      {link?.on && link.stems?.problem ? (
+        <div className={styles.linkWarning} role="alert"><p>{link.stems.problem}</p></div>
+      ) : null}
       <fieldset className={styles.linkKeySort} disabled={!canChoose}>
         <legend>Key sorting</legend>
         <label><input type="radio" name="link-key-sort" checked={preferences.djSystem.linkKeySort === "alphabetical"}

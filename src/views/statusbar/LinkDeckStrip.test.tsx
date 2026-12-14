@@ -119,6 +119,12 @@ describe("LinkDeckStrip", () => {
     expect(host.querySelector('[aria-label="Player 2"]')?.hasAttribute("data-loaded")).toBe(false);
   });
 
+  it("marks the decks that get stems, and only those", () => {
+    render({ peers: [peer()], link: on([cdj({ number: 1 }), cdj({ number: 3, name: "CDJ-2000NXS2", stems: true })]), onToggle: () => {} });
+    expect(host.querySelector('[aria-label="Player 1"]')?.textContent).not.toContain("STEMS");
+    expect(host.querySelector('[aria-label="Player 3"]')?.textContent).toContain("STEMS");
+  });
+
   it("lights each lamp from what the player reports", () => {
     const deck = (n: number) => host.querySelector(`[aria-label="Player ${n}"]`);
     const lit = (n: number, lamp: string) =>

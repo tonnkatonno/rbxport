@@ -28,7 +28,7 @@ const STEM_MAKER: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 read -r request
 printf '%s\n' "$request" >> "$here/requests"
-case $request in *'"store"'*) kind=store ;; *) kind=stick ;; esac
+case $request in *'"store"'*) kind=store ;; *'"link"'*) kind=link ;; *) kind=stick ;; esac
 cat "$here/$kind"
 [ -e "$here/hang" ] && { cat > /dev/null; exit 130; }
 echo "boom" >&2
@@ -117,6 +117,8 @@ fn stems_follow_their_tracks_onto_every_stick() {
     let (rig, _app) = Rig::new();
     std::env::set_var("RBXPORT_STEM_TOOL", rig.path("maker/stemkeszito"));
     std::env::set_var("RB_LITE_FAKE_VOLUMES", format!("{}:{}", rig.path("A").display(), rig.path("B").display()));
+    // The sticks by themselves first; LINK has its turn further down.
+    std::env::set_var("RBXPORT_LINK_STEMS", "0");
     let end = json!({ "state": "end", "removed": 0 });
     let (one, two, three) = (track_id(1), track_id(2), track_id(3));
     let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -192,13 +194,39 @@ fn stems_follow_their_tracks_onto_every_stick() {
     assert_eq!((stopped.tracks.ready, stopped.tracks.stopped, stopped.sticks.len()), (1, true, 0));
     std::fs::remove_file(rig.path("maker/hang")).unwrap();
     rig.asked();
-    rig.answer("stick", &[line(0, "done", ""), line(1, "done", ""), end]);
+    rig.answer("stick", &[line(0, "done", ""), line(1, "done", ""), end.clone()]);
     rig.export("B", &[&one]);
     let mut expected = [id_on(&rig.path("B"), &one), id_on(&rig.path("B"), &three)];
     expected.sort_unstable();
     let mut made: Vec<u32> = serde_json::from_value(rig.asked()[0]["make"].clone()).unwrap();
     made.sort_unstable();
     assert_eq!(made, expected);
+
+    // The stem bank for LINK is one more place the stems go to, the whole of
+    // it brought in line with the marked tracks, each by its own id in the
+    // library, which is what a player knows it by over LINK. A run counts
+    // its own tracks only.
+    std::env::remove_var("RBXPORT_LINK_STEMS");
+    std::env::set_var("RBXPORT_LINK_STEMS_DIR", rig.path("bank"));
+    let in_bank = |request: &Value| -> Vec<(String, PathBuf)> {
+        assert_eq!(request["link"], json!(rig.path("bank")));
+        let tracks = request["tracks"].as_array().unwrap();
+        tracks.iter().map(|t| (t["id"].to_string(), PathBuf::from(t["source"].as_str().unwrap()))).collect()
+    };
+    let track = |id: &str, file: &str| (id.to_owned(), rig.path(file));
+    rig.answer("store", &[line(0, "ready", ""), end.clone()]);
+    rig.answer("stick", &[line(0, "done", ""), end.clone()]);
+    rig.answer("link", &[line(0, "ready", ""), line(1, "start", ""), line(1, "done", ""), line(2, "done", ""), end]);
+    let done = rig.generate(&[&two]).unwrap();
+    assert_eq!(done.sticks.iter().map(|s| (s.name.as_str(), s.report.ready, s.report.made)).collect::<Vec<_>>(), [("B", 1, 1), ("LINK", 1, 1)]);
+    let asked = rig.asked();
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    assert_eq!(in_bank(&asked[2]), [track(&one, "1.mp3"), track(&two, "2.mp3"), track(&three, "3.mp3")]);
+    rig.answer("stick", &[json!({ "state": "end", "removed": 1 })]);
+    rig.answer("link", &[line(0, "ready", ""), line(1, "ready", ""), json!({ "state": "end", "removed": 1 })]);
+    let removed = run(stems::remove_stems(rig.app.clone(), rig.app.state(), vec![two.clone()])).unwrap();
+    assert_eq!(removed.iter().map(|s| (s.name.as_str(), s.report.removed)).collect::<Vec<_>>(), [("B", 1), ("LINK", 1)]);
+    assert_eq!(in_bank(&rig.asked()[1]), [track(&one, "1.mp3"), track(&three, "3.mp3")]);
 
     // Without the stem maker, Generate Stems says so, and an export to a
     // stick with stems says they were left alone.

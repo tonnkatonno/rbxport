@@ -167,13 +167,9 @@ left as they are. The stick is only read.
 ## Stems for a modded CDJ-2000NXS2
 
 A CDJ-2000NXS2 with the Stems firmware mod can mute a track's drums, bass,
-vocals and the rest separately, when the USB holds the track's stems. They
-are made on this computer by the stem maker (`stemkeszito`), which has to be
-installed.
-
-Stems do not work over LINK from this computer: the mod looks for them only on
-the player's own USB or SD card, or on another player's. It does not ask a
-computer for them.
+vocals and the rest separately, when it gets the track's stems with it, from a
+USB or over [LINK](#stems-over-link). They are made on this computer by the stem
+maker (`stemkeszito`), which has to be installed.
 
 Select one track or as many as you like, right-click, and choose **Generate
 Stems**. The status bar shows how far it is and has **Stop**; you can go on
@@ -188,9 +184,33 @@ working meanwhile.
 - Only MP3, WAV, AIFF and FLAC files at 44.1 kHz, up to 50 minutes, can have
   stems. The others are named and left out.
 
-**Remove Stems** takes them off the connected USBs and off later exports. A
-USB that is not connected keeps the ones it has. Generating them again takes
-only the time of writing them.
+**Remove Stems** takes them off the connected USBs, off later exports and off
+LINK. A USB that is not connected keeps the ones it has. Generating them again
+takes only the time of writing them.
+
+### Stems over LINK
+
+With LINK on, a track that has stems takes them along to a modded player:
+
+- Drop it on a deck in rbxport. The deck says **STEMS** once it is ready for
+  them, some ten seconds after LINK came on.
+- Or load it on the player: open **LINK** and choose the USB of player 4,
+  `RBXPORT`. It is this computer too, with the same library. Tracks loaded from
+  `rekordbox` come without stems.
+
+It takes player number 4, or the next one down that no deck uses.
+
+Linux needs one command first, once. Without it LINK works as before, and the
+status bar says what is missing:
+
+```sh
+echo 'net.ipv4.ip_unprivileged_port_start=111' | sudo tee /etc/sysctl.d/90-rbxport-link.conf && sudo sysctl -p /etc/sysctl.d/90-rbxport-link.conf
+```
+
+A player asks for another player's files on network port 111, which Linux keeps
+from ordinary programs; this lets them have ports 111 and up. While LINK is on,
+the network adapter also has a second address, for the second player. The stems
+for LINK take as much room on this computer as on a USB.
 
 How it works: [stems reference](../reference/stems.md).
 

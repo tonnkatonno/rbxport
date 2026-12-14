@@ -37,11 +37,19 @@ struct Served {
     /// Track 0's `djmdContent.ID`.
     track: u32,
     path: String,
+    library: Arc<rbl_index::Library>,
 }
 
 /// A three-track fixture library with one real audio file and the captured
 /// analysis files behind track 0, served on loopback.
 fn serve() -> Served {
+    let served = serve_on(Ports::EPHEMERAL);
+    bring_up(&served.link);
+    served
+}
+
+/// The same on other ports, and with no player heard yet.
+fn serve_on(ports: Ports) -> Served {
     let dir = tempfile::tempdir().unwrap();
     let audio: Vec<u8> = (0..100_000_u32).map(|i| (i % 253) as u8).collect();
     let audio_dir = dir.path().join("Music").join("Crate");
@@ -68,18 +76,19 @@ fn serve() -> Served {
     let db = Db::open(location.clone(), OpenMode::ReadOnly).unwrap();
     let (library, _) = rbl_index::load(&db).unwrap();
     let track = u32::try_from(library.ids[0]).unwrap();
+    let library = Arc::new(library);
     let source = Arc::new(StaticSource {
-        library: Arc::new(library),
+        library: Arc::clone(&library),
         share_root: location.share_root.clone(),
     });
-    let link = LinkExport::start(source, Interface::loopback(), Ports::EPHEMERAL).unwrap();
-    bring_up(&link);
+    let link = LinkExport::start(source, Interface::loopback(), ports).unwrap();
     Served {
         _dir: dir,
         link,
         audio,
         track,
         path: path.to_str().unwrap().to_owned(),
+        library,
     }
 }
 
@@ -359,4 +368,185 @@ async fn alphatheta_connects_client_reads_metadata_and_analysis_from_us() {
     tokio::task::spawn_blocking(move || served.link.stop())
         .await
         .unwrap();
+}
+
+// --- stems ------------------------------------------------------------------
+
+/// A CDJ-2000NXS2 at 127.0.0.1, player 3: it says it is there every second
+/// and a half, as one does, and hears what is sent to it.
+#[cfg(target_os = "linux")]
+struct Deck {
+    socket: std::net::UdpSocket,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Deck {
+    const NUMBER: u8 = 3;
+
+    fn new() -> Self {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        Self { socket, stop: Arc::default(), thread: None }
+    }
+
+    fn port(&self) -> u16 {
+        self.socket.local_addr().unwrap().port()
+    }
+
+    fn join(&mut self, announce_port: u16) {
+        let (socket, stop) = (self.socket.try_clone().unwrap(), Arc::clone(&self.stop));
+        self.thread = Some(std::thread::spawn(move || {
+            let mac = [0xc8, 0x3d, 0xfc, 0x03, 0x0d, 0x57];
+            let localhost = std::net::Ipv4Addr::LOCALHOST;
+            let packet = rbl_prolink::player_keep_alive("CDJ-2000NXS2", Self::NUMBER, mac, localhost, 2);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                socket.send_to(&packet, (localhost, announce_port)).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }));
+    }
+
+    /// The next packet of `kind`, and who sent it; the rest is dropped.
+    fn hear(&self, kind: u8) -> (Vec<u8>, std::net::SocketAddr) {
+        self.hear_where(|packet, _| rbl_prolink::packet_kind(packet) == Ok(kind))
+    }
+
+    fn hear_where(&self, wanted: impl Fn(&[u8], std::net::SocketAddr) -> bool) -> (Vec<u8>, std::net::SocketAddr) {
+        let mut buffer = [0_u8; 2048];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Ok((len, from)) = self.socket.recv_from(&mut buffer) {
+                if wanted(&buffer[..len], from) {
+                    return (buffer[..len].to_vec(), from);
+                }
+            }
+        }
+        panic!("the packet did not come");
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Deck {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// What a deck asks before it uses a player's USB.
+#[cfg(target_os = "linux")]
+fn media_query(device: u8, slot: u8) -> Vec<u8> {
+    let mut packet = rbl_prolink::MAGIC.to_vec();
+    packet.push(0x05);
+    let mut name = b"CDJ-2000NXS2".to_vec();
+    name.resize(rbl_prolink::NAME_LEN, 0);
+    packet.extend_from_slice(&name);
+    packet.extend_from_slice(&[0x01, 0x00, Deck::NUMBER, 0x00, 0x0c, 127, 0, 0, 1]);
+    packet.extend_from_slice(&[0, 0, 0, device, 0, 0, 0, slot]);
+    packet
+}
+
+/// Stems over LINK, as a CDJ-2000NXS2 with the Stems mod goes through it:
+/// the stem player appears at an address of its own with a USB in, the deck
+/// asks for that USB and mounts it, and from then on a track with stems is
+/// loaded off it, database, audio and stem files alike. Everything else
+/// still comes from rekordbox. (127.0.0.2 needs no setting up on Linux.)
+#[cfg(target_os = "linux")]
+#[test]
+fn a_track_with_stems_is_loaded_off_the_stem_player_and_the_rest_from_rekordbox() {
+    use rbl_link::stem_address::Held;
+    use rbl_link::{LinkState, StemSetup};
+    use rbl_prolink::{load_track_command_from, REKORDBOX_NAME, SLOT_REKORDBOX, SLOT_USB};
+
+    const LOAD_TRACK: u8 = 0x19;
+    const STEM_AT: std::net::Ipv4Addr = std::net::Ipv4Addr::new(127, 0, 0, 2);
+
+    let mut deck = Deck::new();
+    let served = serve_on(Ports { player: deck.port(), ..Ports::EPHEMERAL });
+    let (link, track) = (&served.link, served.track);
+    deck.join(link.beacon_ports().0);
+    until("the link did not come up", || link.link_state() == LinkState::Up { number: LINK_DEVICE_NUMBER });
+    let from_rekordbox = |track| {
+        load_track_command_from(REKORDBOX_NAME, LINK_DEVICE_NUMBER, Deck::NUMBER, LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track)
+    };
+    let off_the_stem_player = |track| {
+        load_track_command_from(REKORDBOX_NAME, LINK_DEVICE_NUMBER, Deck::NUMBER, 4, SLOT_USB, track)
+    };
+
+    // A bank with the stems of one track, as the stem maker leaves it.
+    let bank = served._dir.path().join("link-stems");
+    let stems = bank.join("CDJMODS/stems/b8fb4f752ae3befc");
+    fs::create_dir_all(&stems).unwrap();
+    fs::create_dir_all(bank.join("RBX")).unwrap();
+    std::os::unix::fs::symlink(&served.path, bank.join(format!("RBX/{track}.mp3"))).unwrap();
+    let index = format!(r#"{{"keyed_by":"rbxport-library","tracks":{{"{track}":{{"bundle":"b8fb4f752ae3befc"}}}}}}"#);
+    fs::write(bank.join("CDJMODS/index.json"), &index).unwrap();
+    let vocal: Vec<u8> = (0..70_000_u32).map(|i| (i % 251) as u8).collect();
+    fs::write(stems.join("stems-sidecar-vocal.s16le.pgz"), &vocal).unwrap();
+
+    link.attach_stems(&served.library, StemSetup { bank, address: Held::existing(STEM_AT), portmap: 0 }).unwrap();
+    let stem = link.stem_servers().unwrap();
+    assert_eq!((stem.address, stem.query.ip(), stem.portmap.ip()), (STEM_AT, STEM_AT.into(), STEM_AT.into()));
+    until("the stem player did not join", || link.stem_player().is_some());
+    assert_eq!(link.stem_player(), Some(4));
+    assert!(link.snapshot().players.iter().all(|player| player.number == Deck::NUMBER), "it is no deck of ours to show");
+
+    // It speaks from its own address: a player with a USB in.
+    let (status, _) = deck.hear_where(|packet, from| rbl_prolink::packet_kind(packet) == Ok(0x0a) && from.ip() == STEM_AT);
+    assert_eq!((status[0x21], status[0x6f]), (4, 0), "player 4, USB loaded");
+    deck.socket.send_to(&media_query(4, SLOT_USB), (STEM_AT, link.beacon_ports().1)).unwrap();
+    let (_, from) = deck.hear(0x06);
+    assert_eq!(from.ip(), std::net::IpAddr::V4(STEM_AT), "asked there, answered from there");
+
+    // rekordbox is mounted, the stem player's USB is not yet: no stems, but
+    // the track loads.
+    let (export, relative) = rbl_link::files::split(&served.path).unwrap();
+    let mut main = mount(link.portmap_address(), &export).unwrap();
+    assert!(link.snapshot().stem_ready.is_empty());
+    link.load_track(Deck::NUMBER, track).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track));
+
+    // The stem player exports its USB and nothing else, rekordbox no USB.
+    assert!(mount(stem.portmap, &export).is_err());
+    assert!(mount(link.portmap_address(), rbl_link::files::STEM_EXPORT).is_err());
+    let mut usb = mount(stem.portmap, rbl_link::files::STEM_EXPORT).unwrap();
+    assert_eq!(link.snapshot().stem_ready, [std::net::Ipv4Addr::LOCALHOST]);
+    link.load_track(Deck::NUMBER, track).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track));
+    link.load_track(Deck::NUMBER, track + 1).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 1), "a track without stems");
+
+    // The deck asks the stem player's own database, which names the track
+    // by its place on the USB; there the audio is, and the stems beside it.
+    let port = database_port(stem.query).unwrap();
+    let mut db = Database::connect((STEM_AT, port).into(), Deck::NUMBER).unwrap();
+    let info = browse(&mut db, kind::TRACK_INFO, &[CTX, track]);
+    assert_eq!(info[4][3], Argument::String(format!("/RBX/{track}.mp3")));
+    assert_eq!(usb.read_file(&format!("RBX/{track}.mp3")).unwrap(), served.audio);
+    assert_eq!(usb.read_file("CDJMODS/index.json").unwrap(), index.as_bytes());
+    assert_eq!(usb.read_file("CDJMODS/stems/b8fb4f752ae3befc/stems-sidecar-vocal.s16le.pgz").unwrap(), vocal);
+
+    // rekordbox's side of it is as it always was.
+    let port = database_port(link.query_address()).unwrap();
+    let mut db = Database::connect((std::net::Ipv4Addr::LOCALHOST, port).into(), Deck::NUMBER).unwrap();
+    let info = browse(&mut db, kind::TRACK_INFO, &[CTX, track]);
+    assert_eq!(info[4][3], Argument::String(served.path.clone()));
+    assert_eq!(main.read_file(&relative).unwrap(), served.audio);
+
+    let Served { link, _dir, .. } = served;
+    link.stop();
+    assert!(database_port(stem.query).is_err(), "the stem player went with the link");
 }

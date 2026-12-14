@@ -781,6 +781,8 @@ pub fn run() {
                 // An update downloaded this run and waiting for the quit
                 // (Windows) is installed now, silently.
                 if matches!(event, tauri::RunEvent::Exit) {
+                    // What LINK asked of the system for stems goes back.
+                    rbl_link::stem_address::give_back();
                     crate::screen_cache::save(handle);
                     crate::update::on_exit(handle);
                 }

@@ -486,23 +486,59 @@ fn write_link_bank(
         }
     }
     progress(done, "");
-    // The stem player joins the link once the bank holds a track's stems.
-    state.link_stems_changed();
+    join_link(state);
     Ok(Some(report))
 }
 
-/// LINK was turned on: the stem bank is brought in line with the marks,
-/// behind everything else, so a track marked before this computer kept a
-/// stem bank has its stems over LINK without being generated again. A run
-/// someone starts meanwhile takes over ([`Running::begin`]), and ends with
-/// the same work.
+/// Puts the stem player on the link once the bank holds a track's stems, if
+/// LINK is on and it is not there yet. It needs an address of its own on the
+/// network adapter for as long as LINK is on (`rbl_link::stem_address`), so
+/// a computer with no stems for LINK is left as it is. Takes about a second,
+/// for which the state is not locked: LINK may be turned off meanwhile, and
+/// the address then goes back at once.
+fn join_link(state: &AppState) {
+    let Some(bank) = link_bank(state) else { return };
+    if rbl_link::stem_bank_tracks(&bank).is_empty() {
+        return;
+    }
+    let Some(interface) = state.with_link(crate::link::Session::without_stem_player).flatten() else { return };
+    let Ok(library) = state.library() else { return };
+    let joined = rbl_link::stem_port_free()
+        .map_err(|error| error.to_string())
+        .and_then(|()| rbl_link::stem_address::hold(&interface))
+        .and_then(|address| {
+            let setup = rbl_link::StemSetup { bank, address, portmap: rbl_link::PLAYER_PORTMAP_PORT };
+            state
+                .with_link(|session| {
+                    // Another session by now, on another adapter: its own
+                    // start sees to it.
+                    if session.without_stem_player().is_some_and(|now| now == interface) {
+                        session.attach_stems(&library, setup)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_or(Ok(()))
+        });
+    if let Err(problem) = &joined {
+        tracing::warn!(%problem, "no stems over LINK");
+    }
+    state.with_link(|session| session.set_stems_problem(joined.err()));
+}
+
+/// LINK was turned on: what the stem bank holds goes out on it, and then the
+/// bank is brought in line with the marks, behind everything else, so a
+/// track marked before this computer kept a stem bank has its stems over
+/// LINK without being generated again. A run someone starts meanwhile takes
+/// over ([`Running::begin`]), and ends with the same work.
 pub(crate) fn link_started(state: &Arc<AppState>) {
     if link_bank(state).is_none() {
         return;
     }
-    let Ok(program) = tool() else { return };
     let state = Arc::clone(state);
     std::thread::spawn(move || {
+        join_link(&state);
+        let Ok(program) = tool() else { return };
         let Some(running) = Running::begin_unasked() else { return };
         match write_link_bank(&state, &program, None, &|| running.cancelled(), &mut |_, _| {}) {
             Ok(Some(report)) => tracing::info!(

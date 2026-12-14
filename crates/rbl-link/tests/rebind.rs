@@ -62,6 +62,7 @@ fn fixed_ports() -> Ports {
         portmap: free_udp(),
         mount: free_udp(),
         nfs: free_udp(),
+        ..Ports::EPHEMERAL
     }
 }
 

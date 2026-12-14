@@ -855,6 +855,11 @@ function AppBody() {
   const toggleLink = useCallback(() => {
     void setLinkOn(!link?.on);
   }, [link?.on, setLinkOn]);
+  // LINK runs without stems when something stands in their way; said once.
+  const stemsProblem = link?.stems?.problem ?? null;
+  useEffect(() => {
+    if (stemsProblem) refuse(stemsProblem);
+  }, [stemsProblem, refuse]);
   const autoStartLink = useCallback(() => setLinkOn(true), [setLinkOn]);
 
   useAutoJoinLink(

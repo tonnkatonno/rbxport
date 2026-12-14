@@ -42,20 +42,6 @@ pub const STEM_MODS: &str = "CDJMODS";
 /// The exports for a library: the folders its tracks live in, allowed as
 /// wholes, and the few tracks too shallow for that by name.
 pub fn exports(library: &Library) -> Exports {
-    exports_with_stems(library, None)
-}
-
-/// The same, and with a stem bank the stem player's USB as well
-/// (`beacon::StemPlayer`): in `/C/`, every track of the library under the
-/// short name the stem player's database session gives it
-/// (`RBX/<id>.<ext>`, [`stem_alias`]), and the bank's `CDJMODS` folder, which
-/// is where the mod looks for a track's stems.
-///
-/// `bank` is the folder the stem maker keeps for the link (`RBX/` with a
-/// link per track that has stems, and `CDJMODS/`). Its links are served too,
-/// so a track that joined the library after the exports were built is
-/// reachable once it has stems.
-pub fn exports_with_stems(library: &Library, bank: Option<&Path>) -> Exports {
     let mut exports = Exports::new();
     let mut trees: Vec<Vfs> = Vec::new();
     for row in 0..library.len() {
@@ -85,18 +71,27 @@ pub fn exports_with_stems(library: &Library, bank: Option<&Path>) -> Exports {
             }
         }
     }
-    if let Some(bank) = bank {
-        let tree = trees.iter().position(|t| t.export_name() == STEM_EXPORT).unwrap_or_else(|| {
-            trees.push(Vfs::new(STEM_EXPORT));
-            trees.len() - 1
-        });
-        if let Some(tree) = trees.get_mut(tree) {
-            stem_usb(tree, library, bank);
-        }
-    }
     for tree in trees {
         exports.insert(tree);
     }
+    exports
+}
+
+/// The stem player's USB (`stem::StemPlayer`), which is all its file server
+/// exports: as `/C/`, every track of the library under the short name the
+/// stem player's database gives it (`RBX/<id>.<ext>`, [`stem_alias`]), and
+/// the bank's `CDJMODS` folder, which is where the Stems firmware mod looks
+/// for a track's stems.
+///
+/// `bank` is the folder the stem maker keeps for the link (`RBX/` with a
+/// link per track that has stems, and `CDJMODS/`). Its links are served too,
+/// so a track that joined the library after the exports were built is
+/// reachable once it has stems.
+pub fn stem_exports(library: &Library, bank: &Path) -> Exports {
+    let mut exports = Exports::new();
+    let mut tree = Vfs::new(STEM_EXPORT);
+    stem_usb(&mut tree, library, bank);
+    exports.insert(tree);
     exports
 }
 

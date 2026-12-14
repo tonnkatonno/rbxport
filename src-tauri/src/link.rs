@@ -106,6 +106,19 @@ pub struct PlayerDto {
     /// The player has mounted the library: a track can be sent to it.
     /// rekordbox refuses a drag to a player until then.
     pub mounted: bool,
+    /// A track that has stems is sent to it with them.
+    pub stems: bool,
+}
+
+/// Stems over LINK, as the window shows them.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStemsDto {
+    /// The number of the player this computer puts on the link for them,
+    /// once it is there.
+    pub player: Option<u8>,
+    /// Why there are none, when something stands in their way.
+    pub problem: Option<String>,
 }
 
 /// Whether LINK is on, on what, and who is listening.
@@ -134,6 +147,7 @@ pub struct LinkStatusDto {
     /// The device number the join settled on — 17, or 18 when another
     /// rekordbox holds 17 — once it has.
     pub number: Option<u8>,
+    pub stems: LinkStemsDto,
 }
 
 impl LinkStatusDto {
@@ -148,6 +162,7 @@ impl LinkStatusDto {
             master_bpm: 120.0,
             state: "off".to_owned(),
             number: None,
+            stems: LinkStemsDto::default(),
         }
     }
 }
@@ -424,6 +439,8 @@ fn save_grid_offset(state: &AppState, track: &str, offset_ms: i16) -> crate::err
 pub struct Session {
     rx3_activation: Option<crate::rx3_link::Activation>,
     export: Option<LinkExport>,
+    /// Why the stem player could not join, when it was tried and could not.
+    stems_problem: parking_lot::Mutex<Option<String>>,
     stop: Arc<AtomicBool>,
     reporter: Option<std::thread::JoinHandle<()>>,
 }
@@ -504,13 +521,12 @@ impl Session {
         let unsupported_command_reporter = Arc::new(|transaction, command, player| {
             crate::sentry::capture_unsupported_link_database_command(transaction, command, player);
         });
-        let export = LinkExport::start_with_stems(
+        let export = LinkExport::start_with_unsupported_command_reporter(
             source,
             chosen,
             Ports::REKORDBOX,
             Some(unsupported_command_reporter),
             state.link_played(),
-            crate::stems::link_bank(state),
         )
         .map_err(|e| e.to_string())?;
         let rx3_activation = match rx3 {
@@ -529,7 +545,7 @@ impl Session {
         let reporter = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
-                let mut last: Option<(String, Option<u8>, Vec<PlayerDto>)> = None;
+                let mut last: Option<(String, Option<u8>, Vec<PlayerDto>, LinkStemsDto)> = None;
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(REPORT_EVERY);
                     let Some(state) = weak.upgrade() else { return };
@@ -546,7 +562,7 @@ impl Session {
                         report(LinkStatusDto::off(status.problem));
                         return;
                     }
-                    let now = (status.state.clone(), status.number, status.players.clone());
+                    let now = (status.state.clone(), status.number, status.players.clone(), status.stems.clone());
                     if last.as_ref() != Some(&now) {
                         last = Some(now);
                         report(status);
@@ -554,7 +570,13 @@ impl Session {
                 }
             })
         };
-        Ok(Self { rx3_activation, export: Some(export), stop, reporter: Some(reporter) })
+        Ok(Self {
+            rx3_activation,
+            export: Some(export),
+            stems_problem: parking_lot::Mutex::default(),
+            stop,
+            reporter: Some(reporter),
+        })
     }
 
     /// The session as the window shows it, with the loaded tracks named
@@ -581,6 +603,7 @@ impl Session {
             master_bpm: f64::from(snapshot.master.bpm_x100) / 100.0,
             state: state.to_owned(),
             number,
+            stems: LinkStemsDto { player: snapshot.stem_player, problem: self.stems_problem.lock().clone() },
         }
     }
 
@@ -600,12 +623,23 @@ impl Session {
         }
     }
 
-    /// The stem bank changed: with stems in it, the stem player joins the
-    /// link (`rbl_link::LinkExport::stems_changed`).
-    pub fn stems_changed(&self) {
-        if let Some(export) = &self.export {
-            export.stems_changed();
-        }
+    /// The interface this session runs on, when the stem player is not
+    /// beside it yet.
+    pub fn without_stem_player(&self) -> Option<Interface> {
+        let export = self.export.as_ref()?;
+        export.stem_servers().is_none().then(|| export.snapshot().interface)
+    }
+
+    /// Puts the stem player on the link (`rbl_link::LinkExport::attach_stems`).
+    pub fn attach_stems(&self, library: &rbl_index::Library, setup: rbl_link::StemSetup) -> Result<(), String> {
+        let Some(export) = &self.export else { return Ok(()) };
+        export.attach_stems(library, setup).map_err(|error| error.to_string())
+    }
+
+    /// Why the stem player is not on the link, for the window; `None` once
+    /// nothing is in its way.
+    pub fn set_stems_problem(&self, problem: Option<String>) {
+        *self.stems_problem.lock() = problem;
     }
 
     /// Tells a CDJ on the link to load a track from our library.
@@ -768,6 +802,7 @@ mod rx3_interface_tests {
             link: LinkState::Up { number: 17 },
             mounted: vec![address],
             stem_player: None,
+            stem_ready: Vec::new(),
         };
 
         let shown = players(None, &snapshot);
@@ -802,6 +837,7 @@ mod rx3_interface_tests {
             link: LinkState::Up { number: 17 },
             mounted: vec![address],
             stem_player: None,
+            stem_ready: Vec::new(),
         };
 
         let shown = players(None, &snapshot);
@@ -836,6 +872,7 @@ fn players(library: Option<&rbl_index::Library>, snapshot: &Snapshot) -> Vec<Pla
             cued: player.cued,
             link_cue: false,
             mounted: snapshot.mounted.contains(&player.address),
+            stems: snapshot.stem_ready.contains(&player.address),
         })
         .collect()
 }

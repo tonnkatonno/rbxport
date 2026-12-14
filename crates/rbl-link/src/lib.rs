@@ -26,6 +26,7 @@ pub mod blobs;
 pub mod catalog;
 pub mod files;
 pub mod join;
+pub mod stem_address;
 pub mod watch;
 
 use std::net::{IpAddr, Ipv4Addr};
@@ -35,7 +36,7 @@ use std::sync::Arc;
 use rbl_dbserver::session::CatalogHandler;
 use rbl_index::Library;
 
-pub use beacon::{LinkState, Player, StemPlayer};
+pub use beacon::{LinkState, Player, StemAddress, StemPlayer};
 pub use catalog::{IndexCatalog, KeyNotation, KeyOrder, Played, Source};
 pub use rbl_dbserver::catalog::{ArtistRole, Edit, HotCueColour, PlayerCue, RootCategory, Sort, TrackColumn};
 pub use rbl_prolink::DeviceType;
@@ -59,6 +60,8 @@ pub struct Ports {
     /// mountd; ephemeral on rekordbox.
     pub mount: u16,
     pub nfs: u16,
+    /// Where the players listen, for what is sent to them.
+    pub player: u16,
 }
 
 impl Ports {
@@ -71,9 +74,10 @@ impl Ports {
         portmap: rbl_nfs::REKORDBOX_PORTMAP_PORT,
         mount: 0,
         nfs: rbl_nfs::NFS_PORT,
+        player: rbl_prolink::PORT_STATUS,
     };
 
-    /// Every port ephemeral, for tests on loopback.
+    /// Every port of ours ephemeral, for tests on loopback.
     pub const EPHEMERAL: Self = Self {
         announce: 0,
         status: 0,
@@ -82,6 +86,7 @@ impl Ports {
         portmap: 0,
         mount: 0,
         nfs: 0,
+        player: rbl_prolink::PORT_STATUS,
     };
 }
 
@@ -138,7 +143,7 @@ pub fn interfaces() -> Vec<Interface> {
 /// but loopback. Link-local (169.254.x.x) addresses stay: that is where a
 /// player's USB LINK adapter sits when nothing hands it a lease.
 fn link_candidates(found: Vec<alphatheta_connect::utils::InterfaceInfo>) -> Vec<Interface> {
-    found
+    stem_address::without_extras(found)
         .into_iter()
         .filter(|i| !i.internal)
         .map(|i| Interface {
@@ -174,17 +179,68 @@ pub struct Snapshot {
     pub mounted: Vec<Ipv4Addr>,
     /// The stem player's number, while it is on the link.
     pub stem_player: Option<u8>,
+    /// The players a track that has stems is sent to with them, by address.
+    pub stem_ready: Vec<Ipv4Addr>,
 }
 
 /// A running link export: the beacon and both servers, bound.
 pub struct LinkExport {
     interface: Interface,
+    ports: Ports,
+    source: Arc<dyn Source>,
     beacon: beacon::Beacon,
     database: rbl_dbserver::net::Bound,
     files: rbl_nfs::net::Bound,
     catalog: Arc<IndexCatalog>,
-    /// The folder the stem maker keeps for the link, when stems go over it.
-    stem_bank: Option<PathBuf>,
+    /// The stem player's side, once it is attached.
+    stem: parking_lot::Mutex<Option<StemSide>>,
+}
+
+/// The port a deck asks a player's portmap on: the privileged one, where
+/// rekordbox's is 50111. [OBS static, CDJ-2000NXS2 1.87] A deck picks by the
+/// devices at the address: 50111 with a rekordbox (17 to 24, 41 to 48)
+/// among them, 111 otherwise.
+pub const PLAYER_PORTMAP_PORT: u16 = 111;
+
+/// What the stem player ([`StemPlayer`]) needs beside the link it joins.
+#[derive(Debug)]
+pub struct StemSetup {
+    /// The folder the stem maker keeps for the link: `RBX/` and `CDJMODS/`.
+    pub bank: PathBuf,
+    /// Its address, another one of the link's adapter than ours; given back
+    /// when the link stops.
+    pub address: stem_address::Held,
+    /// Its portmap port: [`PLAYER_PORTMAP_PORT`] on the link, `0` for a test.
+    pub portmap: u16,
+}
+
+/// Whether the stem player's portmap port can be had here at all: on most
+/// systems a port this low is kept from ordinary programs until the system
+/// is told otherwise. Asked before the adapter is given an address for
+/// nothing.
+pub fn stem_port_free() -> Result<(), LinkError> {
+    match std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, PLAYER_PORTMAP_PORT)) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(LinkError::Bind(explain_stem(&error, "UDP", PLAYER_PORTMAP_PORT, Ipv4Addr::LOCALHOST))),
+    }
+}
+
+/// The stem player's servers: the library's database again, answering as
+/// that player and naming each track by its place on its USB, and a file
+/// server exporting that USB.
+struct StemSide {
+    bank: PathBuf,
+    address: stem_address::Held,
+    database: rbl_dbserver::net::Bound,
+    files: rbl_nfs::net::Bound,
+}
+
+/// Where the stem player can be reached, once it is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StemServers {
+    pub address: Ipv4Addr,
+    pub query: std::net::SocketAddr,
+    pub portmap: std::net::SocketAddr,
 }
 
 /// The tracks a stem bank holds stems for, by the id a player knows them by:
@@ -249,35 +305,20 @@ impl LinkExport {
         Self::start_with_unsupported_command_reporter(source, interface, ports, None, Played::default())
     }
 
-    /// Starts Link Export as [`LinkExport::start_with_stems`] does, with no
-    /// stem bank.
-    pub fn start_with_unsupported_command_reporter(
-        source: Arc<dyn Source>,
-        interface: Interface,
-        ports: Ports,
-        unsupported_command_reporter: Option<UnsupportedCommandReporter>,
-        colour: Played,
-    ) -> Result<Self, LinkError> {
-        Self::start_with_stems(source, interface, ports, unsupported_command_reporter, colour, None)
-    }
-
     /// Starts Link Export and optionally observes generic unsupported database
     /// requests without making the protocol layer depend on telemetry.
     /// Players are told only this session's played tracks; every mark it
     /// sets or clears is copied into `colour`, which the caller keeps so the
     /// window's colouring outlives the session as rekordbox's does.
     ///
-    /// With a `stem_bank` — the folder the stem maker keeps for the link —
-    /// stems go over LINK too: the file server carries the stem player's USB
-    /// ([`files::exports_with_stems`]), and the stem player joins the link
-    /// once the bank holds a track's stems ([`LinkExport::stems_changed`]).
-    pub fn start_with_stems(
+    /// Stems go over LINK once the stem player is attached
+    /// ([`LinkExport::attach_stems`]).
+    pub fn start_with_unsupported_command_reporter(
         source: Arc<dyn Source>,
         interface: Interface,
         ports: Ports,
         unsupported_command_reporter: Option<UnsupportedCommandReporter>,
         colour: Played,
-        stem_bank: Option<PathBuf>,
     ) -> Result<Self, LinkError> {
         let library = source.library().ok_or(LinkError::NoLibrary)?;
         let catalog = Arc::new(IndexCatalog::new(Arc::clone(&source), Played::default()).with_colour(colour));
@@ -297,27 +338,16 @@ impl LinkExport {
                 mode: interface_mode::selected(interface.mac),
                 announce_port: ports.announce,
                 status_port: ports.status,
-                player_port: rbl_prolink::PORT_STATUS,
+                player_port: ports.player,
                 beat_port: rbl_prolink::PORT_BEAT,
                 computer_name: computer_name(),
             },
-            Arc::new(Facts { source }),
+            Arc::new(Facts { source: Arc::clone(&source) }),
         )
         .map_err(|e| LinkError::Bind(explain(&e, "UDP", ports.announce)))?;
         let number = beacon.number_cell();
-        if let Some(bank) = &stem_bank {
-            // Both folders exist from the start, so a deck that mounts the
-            // stem player's USB finds directories and not names without one.
-            for folder in [rbl_dbserver::session::STEM_FOLDER, files::STEM_MODS] {
-                if let Err(error) = std::fs::create_dir_all(bank.join(folder)) {
-                    tracing::warn!(bank = %bank.display(), folder, %error, "the stem bank's folder could not be made");
-                }
-            }
-        }
 
-        let mut handler = CatalogHandler::new(catalog.clone())
-            .with_device(Arc::clone(&number))
-            .with_stem_player(beacon.stem_player().number_cell());
+        let mut handler = CatalogHandler::new(catalog.clone()).with_device(Arc::clone(&number));
         if let Some(reporter) = unsupported_command_reporter {
             handler = handler.with_unsupported_command_reporter(reporter);
         }
@@ -340,7 +370,7 @@ impl LinkExport {
         let export_host = (!interface.address.is_loopback())
             .then(|| format!("{}/{}", interface.address, interface.netmask));
         let files = match rbl_nfs::net::Bound::start(
-            files::exports_with_stems(&library, stem_bank.as_deref()),
+            files::exports(&library),
             listen_on,
             ports.portmap,
             ports.mount,
@@ -361,30 +391,105 @@ impl LinkExport {
             address = %interface.address,
             database = %database.database_address(),
             nfs = %files.nfs_address(),
-            stem_bank = %stem_bank.as_deref().map_or_else(|| "none".to_owned(), |bank| bank.display().to_string()),
             "link export started"
         );
-        let export = Self {
+        Ok(Self {
             interface,
+            ports,
+            source,
             beacon,
             database,
             files,
             catalog,
-            stem_bank,
+            stem: parking_lot::Mutex::new(None),
+        })
+    }
+
+    /// Puts the stem player beside us, so stems go over LINK too
+    /// ([`StemPlayer`]): its database and file servers and its sockets, all
+    /// at `setup.address`. It joins the link once the bank holds a track's
+    /// stems ([`LinkExport::stems_changed`]). Done once; a second call
+    /// changes nothing.
+    ///
+    /// The library is an argument rather than asked of the source here: the
+    /// app calls this holding the lock the source would want.
+    ///
+    /// An error leaves the link as it was, without the stem player — most
+    /// likely [`PLAYER_PORTMAP_PORT`], which an ordinary program may not
+    /// bind unless the system lets it ([`stem_port_free`]).
+    pub fn attach_stems(&self, library: &Library, setup: StemSetup) -> Result<(), LinkError> {
+        let mut side = self.stem.lock();
+        if side.is_some() {
+            return Ok(());
+        }
+        // Both folders exist from the start, so a deck that mounts the stem
+        // player's USB finds directories and not names without one.
+        for folder in [rbl_dbserver::session::STEM_FOLDER, files::STEM_MODS] {
+            if let Err(error) = std::fs::create_dir_all(setup.bank.join(folder)) {
+                tracing::warn!(bank = %setup.bank.display(), folder, %error, "the stem bank's folder could not be made");
+            }
+        }
+        let address = setup.address.address();
+        let stem = self.beacon.stem_player();
+        let handler: Arc<dyn rbl_dbserver::net::Handler> =
+            Arc::new(CatalogHandler::new(self.catalog.clone()).with_device(stem.number_cell()).for_stem_player());
+        let listen_on = IpAddr::V4(address);
+        let database = rbl_dbserver::net::Bound::start(handler, listen_on, self.ports.query, 0)
+            .map_err(|e| LinkError::Bind(explain_stem(&e, "TCP", self.ports.query, address)))?;
+        let export_host = (!address.is_loopback()).then(|| format!("{address}/{}", self.interface.netmask));
+        let files = match rbl_nfs::net::Bound::start(
+            files::stem_exports(library, &setup.bank),
+            listen_on,
+            setup.portmap,
+            0,
+            self.ports.nfs,
+            export_host,
+            Some(stem.number_cell()),
+        ) {
+            Ok(files) => files,
+            Err(e) => {
+                database.shutdown();
+                return Err(LinkError::Bind(explain_stem(&e, "UDP", setup.portmap, address)));
+            }
         };
-        export.stems_changed();
-        Ok(export)
+        let at = StemAddress { address, mac: self.interface.mac };
+        if let Err(e) = self.beacon.attach_stem(at, Arc::new(Facts { source: Arc::clone(&self.source) })) {
+            files.shutdown();
+            database.shutdown();
+            return Err(LinkError::Bind(explain_stem(&e, "UDP", self.ports.status, address)));
+        }
+        tracing::info!(
+            %address,
+            database = %database.database_address(),
+            portmap = %files.portmap_address(),
+            nfs = %files.nfs_address(),
+            bank = %setup.bank.display(),
+            "the stem player has its address and its servers"
+        );
+        *side = Some(StemSide { bank: setup.bank, address: setup.address, database, files });
+        drop(side);
+        self.stems_changed();
+        Ok(())
+    }
+
+    /// Where the stem player can be reached, once it is attached.
+    pub fn stem_servers(&self) -> Option<StemServers> {
+        self.stem.lock().as_ref().map(|side| StemServers {
+            address: side.address.address(),
+            query: side.database.query_address(),
+            portmap: side.files.portmap_address(),
+        })
     }
 
     /// After the stem bank changed: once it holds a track's stems the stem
-    /// player is asked for, and joins the link beside us. It is not taken
-    /// off again when the bank empties: a deck drops its mounts of us when
-    /// it sees the stem player leave ([`StemPlayer`]).
+    /// player is asked for, and joins the link beside us. It stays for as
+    /// long as the link is up, with the bank emptied too.
     pub fn stems_changed(&self) {
-        let Some(bank) = &self.stem_bank else { return };
+        let side = self.stem.lock();
+        let Some(side) = side.as_ref() else { return };
         let stem = self.beacon.stem_player();
         if !stem.wanted() {
-            let tracks = stem_bank_tracks(bank).len();
+            let tracks = stem_bank_tracks(&side.bank).len();
             if tracks > 0 {
                 tracing::info!(tracks, "the stem bank holds stems; the stem player will join the link");
                 stem.want();
@@ -397,15 +502,28 @@ impl LinkExport {
         self.beacon.stem_player().number()
     }
 
+    /// The players a track is sent to with its stems, by address: the ones
+    /// that take them and have the stem player's USB mounted.
+    fn stem_ready(&self, players: &[Player]) -> Vec<Ipv4Addr> {
+        let side = self.stem.lock();
+        let Some(side) = side.as_ref().filter(|_| self.stem_player().is_some()) else { return Vec::new() };
+        players
+            .iter()
+            .filter(|player| takes_stems(&player.name) && side.files.has_mounted(files::STEM_EXPORT, player.address))
+            .map(|player| player.address)
+            .collect()
+    }
+
     /// Whether `track_id` goes to `player` off the stem player's USB: the
     /// player is one that takes stems that way, the bank holds the track's,
     /// and the player has the stem player's USB mounted.
     fn by_stem_player(&self, player: &Player, track_id: u32) -> bool {
-        let (Some(bank), Some(stem)) = (&self.stem_bank, self.stem_player()) else { return false };
-        if !takes_stems(&player.name) || !stem_bank_tracks(bank).contains(&track_id) {
+        let side = self.stem.lock();
+        let (Some(side), Some(stem)) = (side.as_ref(), self.stem_player()) else { return false };
+        if !takes_stems(&player.name) || !stem_bank_tracks(&side.bank).contains(&track_id) {
             return false;
         }
-        if !self.files.has_mounted(files::STEM_EXPORT, player.address) {
+        if !side.files.has_mounted(files::STEM_EXPORT, player.address) {
             tracing::info!(
                 player = player.number,
                 track_id,
@@ -423,14 +541,17 @@ impl LinkExport {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let players = self.beacon.players();
+        let stem_ready = self.stem_ready(&players);
         Snapshot {
             interface: self.interface.clone(),
             database_port: self.database.database_address().port(),
-            players: self.beacon.players(),
+            players,
             master: self.beacon.master_state(),
             link: self.beacon.link_state(),
             mounted: self.files.mounted_hosts(),
             stem_player: self.stem_player(),
+            stem_ready,
         }
     }
 
@@ -517,6 +638,12 @@ impl LinkExport {
     /// even after the interface has lost its address.
     pub fn stop(self) {
         self.beacon.stop();
+        // The stem player's address goes back once nothing is bound to it.
+        if let Some(StemSide { address, database, files, .. }) = self.stem.lock().take() {
+            database.shutdown();
+            files.shutdown();
+            drop(address);
+        }
         self.database.shutdown();
         self.files.shutdown();
         tracing::info!("link export stopped");
@@ -557,6 +684,25 @@ fn explain(error: &std::io::Error, protocol: &str, port: u16) -> String {
             format!("Not allowed to bind {protocol} port {port}.")
         }
         _ => format!("Could not bind {protocol} port {port}: {error}"),
+    }
+}
+
+/// Why one of the stem player's ports could not be bound, in words worth
+/// showing.
+fn explain_stem(error: &std::io::Error, protocol: &str, port: u16, address: Ipv4Addr) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied if port < 1024 && cfg!(target_os = "linux") => format!(
+            "No stems over LINK: not allowed to bind {protocol} port {port}, where a deck asks a player for its files. \
+             Let ordinary programs have it, once: sudo sysctl -w net.ipv4.ip_unprivileged_port_start={port} \
+             (and the same line in a file under /etc/sysctl.d to keep it after a restart)."
+        ),
+        std::io::ErrorKind::PermissionDenied => {
+            format!("No stems over LINK: not allowed to bind {protocol} port {port} at {address}.")
+        }
+        std::io::ErrorKind::AddrInUse => {
+            format!("No stems over LINK: {protocol} port {port} at {address} is already in use.")
+        }
+        _ => format!("No stems over LINK: could not bind {protocol} port {port} at {address}: {error}"),
     }
 }
 

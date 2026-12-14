@@ -6,10 +6,8 @@
 //! sent a CDJ-3000 (`docs/pre-release/design-notes/link-export-capture.md`).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use crate::catalog::{
     Analysis, ArtistRole, ArtworkSize, Catalog, Edit, HotCueBankCue, HotCueColour, MyTag,
@@ -37,11 +35,11 @@ pub const STEM_FOLDER: &str = "RBX";
 /// extension being the file's own in lower case, and none when the file has
 /// none.
 ///
-/// The stem player is the library again, as a player with a USB
-/// (`rbl-link`'s `beacon`): what a CDJ-2000NXS2 with the Stems firmware mod
-/// takes stems for. The mod reads this path out of `CDJMODS/index.json` into
-/// a buffer of 150 characters and opens it to time an MP3, so it is short and
-/// plain where the file's own path may be neither.
+/// The stem player is the library again, as a player with a USB at an
+/// address of its own (`rbl-link`'s `stem`): what a CDJ-2000NXS2 with the
+/// Stems firmware mod takes stems for. The mod reads this path out of
+/// `CDJMODS/index.json` into a buffer of 150 characters and opens it to time
+/// an MP3, so it is short and plain where the file's own path may be neither.
 pub fn stem_alias(id: u32, path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or("");
     match name.rsplit_once('.') {
@@ -52,78 +50,6 @@ pub fn stem_alias(id: u32, path: &str) -> String {
     }
 }
 
-/// How soon after its setup reply a player ends a session it did not mean
-/// for the device that answered. [OBS, 2026-12-14] A CDJ-2000NXS2 on 1.87
-/// closes within two milliseconds and tries again 130 ms later.
-const REFUSED_WITHIN: Duration = Duration::from_millis(500);
-
-/// Which of our two devices each player's next session answers as.
-///
-/// With the stem player on, a player reaches rekordbox and the stem player
-/// at one address and one port, and its setup request names only itself.
-/// [OBS static, CDJ-2000NXS2 1.87, the database client's connect at
-/// `0x08290540`] It checks the number in the setup reply against the device
-/// it meant, and on another closes the connection and connects again. So a
-/// session closed straight after its setup reply was meant for the other
-/// device, and the next one from that player answers as that.
-#[derive(Debug, Default)]
-pub struct Identities {
-    peers: Mutex<HashMap<IpAddr, PeerIdentity>>,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct PeerIdentity {
-    /// The next session answers as the stem player.
-    stem_next: bool,
-    /// Sessions refused in a row.
-    refused: u8,
-    /// Decides once taking turns has failed.
-    dice: u32,
-}
-
-impl Identities {
-    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<IpAddr, PeerIdentity>> {
-        self.peers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether the next session from `peer` answers as the stem player.
-    pub fn stem_next(&self, peer: IpAddr) -> bool {
-        self.peers().get(&peer).is_some_and(|identity| identity.stem_next)
-    }
-
-    /// A session from `peer` was ended straight after its setup reply: the
-    /// next one answers as the other device. Two sessions a player wants at
-    /// once, one for each device, could take turns being refused for ever,
-    /// so after three in a row a coin decides.
-    pub fn refused(&self, peer: IpAddr, as_stem: bool) {
-        let mut peers = self.peers();
-        let identity = peers.entry(peer).or_default();
-        identity.refused = identity.refused.saturating_add(1);
-        identity.stem_next = if identity.refused < 3 {
-            !as_stem
-        } else {
-            if identity.dice == 0 {
-                identity.dice = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0x9e37_79b9, |since| since.subsec_nanos() | 1);
-            }
-            // xorshift32
-            identity.dice ^= identity.dice << 13;
-            identity.dice ^= identity.dice >> 17;
-            identity.dice ^= identity.dice << 5;
-            identity.dice & 0x100 != 0
-        };
-    }
-
-    /// A session from `peer` was kept: the next one answers the same way.
-    pub fn accepted(&self, peer: IpAddr, as_stem: bool) {
-        let mut peers = self.peers();
-        let identity = peers.entry(peer).or_default();
-        identity.refused = 0;
-        identity.stem_next = as_stem;
-    }
-}
-
 /// Serves a catalog to every player that connects.
 pub struct CatalogHandler {
     catalog: Arc<dyn Catalog>,
@@ -131,9 +57,8 @@ pub struct CatalogHandler {
     /// another rekordbox holds 17 — and `0` while there is none, which is
     /// also what keeps the port query unanswered until the link is up.
     device: Arc<AtomicU8>,
-    /// The stem player's number, `0` while there is none.
-    stem_device: Arc<AtomicU8>,
-    identities: Arc<Identities>,
+    /// Serving as the stem player: see [`CatalogHandler::for_stem_player`].
+    stem: bool,
     unsupported_command_reporter: Option<UnsupportedCommandReporter>,
 }
 
@@ -142,8 +67,7 @@ impl CatalogHandler {
         Self {
             catalog,
             device: Arc::new(AtomicU8::new(DEVICE)),
-            stem_device: Arc::new(AtomicU8::new(0)),
-            identities: Arc::new(Identities::default()),
+            stem: false,
             unsupported_command_reporter: None,
         }
     }
@@ -155,13 +79,21 @@ impl CatalogHandler {
         self
     }
 
-    /// Answers as the stem player too, while `device` holds its number: a
-    /// player's session is for one of the two, found out as [`Identities`]
-    /// says.
+    /// The handler of the stem player's own database server: its sessions
+    /// give a track's path as its place on that player's USB
+    /// ([`stem_alias`]), and log what they are asked. Its number comes from
+    /// [`CatalogHandler::with_device`], as any handler's does.
     #[must_use]
-    pub fn with_stem_player(mut self, device: Arc<AtomicU8>) -> Self {
-        self.stem_device = device;
+    pub const fn for_stem_player(mut self) -> Self {
+        self.stem = true;
         self
+    }
+
+    fn session(&self, device: u8) -> LinkSession {
+        let session = LinkSession::new(Arc::clone(&self.catalog))
+            .as_device(device)
+            .with_unsupported_command_reporter(self.unsupported_command_reporter.clone());
+        if self.stem { session.as_stem_player() } else { session }
     }
 
     /// Reports generic `0x4003` responses without coupling protocol handling
@@ -175,37 +107,13 @@ impl CatalogHandler {
 
 impl Handler for CatalogHandler {
     fn open(&self) -> Box<dyn Session> {
-        let device = self.device.load(Ordering::Relaxed);
-        Box::new(
-            LinkSession::new(Arc::clone(&self.catalog))
-                .as_device(device)
-                .with_unsupported_command_reporter(self.unsupported_command_reporter.clone()),
-        )
+        Box::new(self.session(self.device.load(Ordering::Relaxed)))
     }
 
     fn open_ready(&self) -> Option<Box<dyn Session>> {
         let device = self.device.load(Ordering::Relaxed);
         if device == 0 { return None; }
-        Some(Box::new(
-            LinkSession::new(Arc::clone(&self.catalog))
-                .as_device(device)
-                .with_unsupported_command_reporter(self.unsupported_command_reporter.clone()),
-        ))
-    }
-
-    fn open_for(&self, peer: IpAddr) -> Option<Box<dyn Session>> {
-        let device = self.device.load(Ordering::Relaxed);
-        if device == 0 { return None; }
-        let stem = self.stem_device.load(Ordering::Relaxed);
-        let session = LinkSession::new(Arc::clone(&self.catalog))
-            .with_unsupported_command_reporter(self.unsupported_command_reporter.clone());
-        if stem == 0 {
-            return Some(Box::new(session.as_device(device)));
-        }
-        let as_stem = self.identities.stem_next(peer);
-        let answering = if as_stem { stem } else { device };
-        tracing::debug!(%peer, device = answering, stem_player = as_stem, "database session answers as this device");
-        Some(Box::new(session.as_device(answering).between_devices(Arc::clone(&self.identities), peer, as_stem)))
+        Some(Box::new(self.session(device)))
     }
 
     fn serving(&self) -> bool {
@@ -264,13 +172,6 @@ pub struct LinkSession {
     device: u8,
     /// Answering as the stem player: a track's path is its [`stem_alias`].
     stem: bool,
-    /// Where to say whether the player kept this session, when it could have
-    /// been meant for either of our devices.
-    identities: Option<(Arc<Identities>, IpAddr)>,
-    /// When the setup reply went out.
-    set_up: Option<Instant>,
-    /// Whether the player asked for anything after its setup.
-    asked: bool,
     unsupported_command_reporter: Option<UnsupportedCommandReporter>,
 }
 
@@ -284,9 +185,6 @@ impl LinkSession {
             filter: crate::filter::TrackFilter::default(),
             device: DEVICE,
             stem: false,
-            identities: None,
-            set_up: None,
-            asked: false,
             unsupported_command_reporter: None,
         }
     }
@@ -301,17 +199,8 @@ impl LinkSession {
     /// The session answering as the stem player: every track's path is its
     /// place on that player's USB ([`stem_alias`]).
     #[must_use]
-    pub fn as_stem_player(mut self) -> Self {
+    pub const fn as_stem_player(mut self) -> Self {
         self.stem = true;
-        self
-    }
-
-    /// The session of a player that may have meant either of our devices:
-    /// `identities` hears whether it kept this one.
-    #[must_use]
-    pub fn between_devices(mut self, identities: Arc<Identities>, peer: IpAddr, as_stem: bool) -> Self {
-        self.stem = as_stem;
-        self.identities = Some((identities, peer));
         self
     }
 
@@ -1587,15 +1476,8 @@ impl Session for LinkSession {
                 "stem player database request"
             );
         }
-        if !matches!(message.kind, kind::SETUP | kind::TEARDOWN) && !self.asked {
-            self.asked = true;
-            if let Some((identities, peer)) = &self.identities {
-                identities.accepted(*peer, self.stem);
-            }
-        }
         match message.kind {
             kind::SETUP => {
-                self.set_up = Some(Instant::now());
                 self.player = u8::try_from(Self::number(message, 0)).unwrap_or(0);
                 self.extended = message.arguments.len() > 1;
                 if self.extended {
@@ -1853,18 +1735,6 @@ impl Session for LinkSession {
             | kind::ANLZ_TAG_2EX
             | kind::USER_INFO => self.handle_blob(message),
             _ => self.handle_menu(message),
-        }
-    }
-
-    fn closed(&mut self) {
-        let Some((identities, peer)) = &self.identities else { return };
-        if !self.asked && self.set_up.is_some_and(|at| at.elapsed() < REFUSED_WITHIN) {
-            tracing::debug!(
-                %peer,
-                device = self.device,
-                "database session ended straight after its setup; the player meant our other device"
-            );
-            identities.refused(*peer, self.stem);
         }
     }
 }
@@ -2184,7 +2054,7 @@ fn track_info_rows(t: &TrackDetails) -> Vec<Item> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod stem_player_tests {
     use super::*;
     use crate::catalog::{Analysis, ArtworkSize, Query, Row};
@@ -2217,10 +2087,9 @@ mod stem_player_tests {
         }
     }
 
-    const PLAYER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 8, 132));
-
-    fn handler(stem: u8) -> CatalogHandler {
-        CatalogHandler::new(Arc::new(OneTrack)).with_stem_player(Arc::new(AtomicU8::new(stem)))
+    /// The handler of a database server answering as `device`.
+    fn handler(device: u8) -> CatalogHandler {
+        CatalogHandler::new(Arc::new(OneTrack)).with_device(Arc::new(AtomicU8::new(device)))
     }
 
     /// The classic setup a CDJ-2000NXS2 sends: its own number, nothing else.
@@ -2272,98 +2141,35 @@ mod stem_player_tests {
     }
 
     #[test]
-    fn without_a_stem_player_every_session_is_rekordboxs() {
-        let handler = handler(0);
-        for _ in 0..3 {
-            let mut session = handler.open_for(PLAYER).unwrap();
-            assert_eq!(answers_as(session.as_mut()), u32::from(DEVICE));
-            session.closed();
+    fn the_stem_players_server_answers_as_it_and_names_tracks_by_their_alias() {
+        let handler = handler(4).for_stem_player();
+        for _ in 0..2 {
+            let mut session = handler.open_ready().unwrap();
+            assert_eq!(answers_as(session.as_mut()), 4);
+            assert_eq!(track_info_path(session.as_mut(), 261_889_119), "/RBX/261889119.mp3");
         }
     }
 
     #[test]
-    fn a_session_ended_straight_after_setup_was_meant_for_the_other_device() {
-        let handler = handler(4);
-        // The player wants the stem player; the first answer is rekordbox's.
-        let mut first = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(first.as_mut()), u32::from(DEVICE));
-        first.closed();
-        let mut second = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(second.as_mut()), 4);
-        assert_eq!(track_info_path(second.as_mut(), 261_889_119), "/RBX/261889119.mp3");
-        second.closed();
-        // Kept, so the next one answers the same way; and when that is not
-        // what the player wants, it is rekordbox's turn again.
-        let mut third = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(third.as_mut()), 4);
-        third.closed();
-        let mut fourth = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(fourth.as_mut()), u32::from(DEVICE));
+    fn rekordboxs_server_names_the_files_own_path() {
+        let handler = handler(DEVICE);
+        let mut session = handler.open_ready().unwrap();
+        assert_eq!(answers_as(session.as_mut()), u32::from(DEVICE));
         assert_eq!(
-            track_info_path(fourth.as_mut(), 261_889_119),
-            "/home/dj/Zene/Ünnepi válogatás/Előadó - Cím (Remix).MP3",
-            "rekordbox's session names the file's own path"
+            track_info_path(session.as_mut(), 261_889_119),
+            "/home/dj/Zene/Ünnepi válogatás/Előadó - Cím (Remix).MP3"
         );
     }
 
     #[test]
-    fn each_player_is_found_out_by_itself() {
-        let handler = handler(4);
-        let other = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 8, 133));
-        let mut refused = handler.open_for(PLAYER).unwrap();
-        answers_as(refused.as_mut());
-        refused.closed();
-        let mut others = handler.open_for(other).unwrap();
-        assert_eq!(answers_as(others.as_mut()), u32::from(DEVICE), "another player's sessions are untouched");
-        let mut next = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(next.as_mut()), 4);
-    }
-
-    #[test]
-    fn a_session_that_asked_for_something_is_not_a_refusal() {
-        let handler = handler(4);
-        let mut session = handler.open_for(PLAYER).unwrap();
-        answers_as(session.as_mut());
-        track_info_path(session.as_mut(), 1);
-        session.closed();
-        let mut next = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(next.as_mut()), u32::from(DEVICE));
-    }
-
-    #[test]
-    fn a_connection_closed_before_its_setup_changes_nothing() {
-        let handler = handler(4);
-        handler.open_for(PLAYER).unwrap().closed();
-        let mut next = handler.open_for(PLAYER).unwrap();
-        assert_eq!(answers_as(next.as_mut()), u32::from(DEVICE));
-    }
-
-    #[test]
-    fn two_sessions_taking_turns_being_refused_both_get_their_device() {
-        // The player wants one session for each device at once and tries
-        // them strictly in turn: the worst case for taking turns ourselves.
-        let handler = handler(4);
-        let mut wanted = [u32::from(DEVICE), 4].into_iter().cycle();
-        let mut open = Vec::new();
-        let mut want = wanted.next().unwrap();
-        for _ in 0..400 {
-            let mut session = handler.open_for(PLAYER).unwrap();
-            if answers_as(session.as_mut()) == want {
-                track_info_path(session.as_mut(), 1);
-                open.push(want);
-                if open.len() == 2 {
-                    break;
-                }
-            } else {
-                session.closed();
-            }
-            want = wanted.next().unwrap();
-            if open.contains(&want) {
-                want = wanted.next().unwrap();
-            }
-        }
-        open.sort_unstable();
-        assert_eq!(open, [4, u32::from(DEVICE)]);
+    fn the_stem_players_server_is_shut_until_it_has_a_number() {
+        let number = Arc::new(AtomicU8::new(0));
+        let handler = CatalogHandler::new(Arc::new(OneTrack)).with_device(Arc::clone(&number)).for_stem_player();
+        assert!(!handler.serving());
+        assert!(handler.open_ready().is_none());
+        number.store(4, Ordering::Relaxed);
+        assert!(handler.serving());
+        assert_eq!(answers_as(handler.open_ready().unwrap().as_mut()), 4);
     }
 }
 

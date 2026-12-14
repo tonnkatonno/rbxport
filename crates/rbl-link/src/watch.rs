@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rbl_prolink::{DeviceTable, KeepAlive};
+use rbl_prolink::{DeviceTable, DeviceType, KeepAlive};
 
 use crate::beacon::Player;
 
@@ -53,12 +53,22 @@ impl Watcher {
                 let started = Instant::now();
                 let mut last_report = Instant::now();
                 let mut buffer = [0_u8; DATAGRAM];
+                let mut own = OwnAddresses::default();
                 while !stop.load(Ordering::Relaxed) {
                     let now = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if let Ok((len, from)) = socket.recv_from(&mut buffer) {
                         let packet = buffer.get(..len).unwrap_or(&[]);
                         tracing::trace!(%from, len, bytes = %rbl_prolink::hex(packet, 64), "announce port received");
                         if let Ok(keep_alive) = KeepAlive::decode(packet) {
+                            // A player at one of this computer's own
+                            // addresses is ours: the stem player LINK puts
+                            // beside rekordbox (`beacon::StemPlayer`). It is
+                            // no device to offer LINK for, and it comes and
+                            // goes with LINK, which would otherwise read as
+                            // the players on the network having changed.
+                            if keep_alive.device_type == DeviceType::Cdj && own.has(keep_alive.ip) {
+                                continue;
+                            }
                             if !table
                                 .peers()
                                 .iter()
@@ -122,6 +132,26 @@ impl Watcher {
             drop(thread.join());
         }
         tracing::debug!("announce port watcher stopped");
+    }
+}
+
+/// How long this computer's addresses are taken as read.
+const OWN_ADDRESSES_FOR: Duration = Duration::from_secs(2);
+
+/// This computer's own IPv4 addresses, read again every couple of seconds.
+#[derive(Default)]
+struct OwnAddresses {
+    read: Option<Instant>,
+    addresses: Vec<Ipv4Addr>,
+}
+
+impl OwnAddresses {
+    fn has(&mut self, address: Ipv4Addr) -> bool {
+        if self.read.is_none_or(|at| at.elapsed() >= OWN_ADDRESSES_FOR) {
+            self.read = Some(Instant::now());
+            self.addresses = crate::stem_address::own_addresses();
+        }
+        self.addresses.contains(&address)
     }
 }
 

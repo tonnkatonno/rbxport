@@ -97,6 +97,18 @@ it("offers automatic LINK joining and saves it as an opt-in", async () => {
   expect(held.update).toHaveBeenCalledWith("djSystem", { autoJoinLink: true });
 });
 
+it("says where the stems are on the link, or why there are none", async () => {
+  const problem = "No stems over LINK: not allowed to bind UDP port 111.";
+  held.backend.linkStatus.mockResolvedValue({ ...off, on: true, state: "up", stems: { player: 4, problem: null } });
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  expect(host.textContent).toContain("select the USB of player 4");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  const listener = held.backend.onLinkStatus.mock.calls[0]![0] as (status: LinkStatus) => void;
+  act(() => listener({ ...off, on: true, state: "up", stems: { player: null, problem } }));
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(problem);
+  expect(host.textContent).not.toContain("select the USB");
+});
+
 it("lists devices up to ID 100 and leaves out TC-SHOWKONTROL above it (issue #582)", async () => {
   const device = (number: number, name: string, kind = "device") => ({
     number, name, kind, address: `10.0.0.${number % 255}`, loaded: null, playing: false, master: false,
