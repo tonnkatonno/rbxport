@@ -72,6 +72,17 @@ only when the stem bank holds stems. It takes the highest of the player numbers
 and the stem player returns with another ten seconds later. With four decks on
 the network there is no number left, and no stems.
 
+Seen on a CDJ-2000NXS2 with the mod (firmware 1.87, 2026-12-14): it mounted the
+stem player's USB a second after the stem player joined, and played a track
+with its stems from beginning to end. The mod keeps some five seconds of the
+vocal, drums and harmonics files ahead of the playing position; with the track
+itself that is about 0.3 MB a second.
+
+When a stem is muted the mod also looks for a waveform of what is left,
+`stems-<what is heard>-waveform.EXT` beside the stem files
+(`stems-vocals-drums-waveform.EXT`). The stem maker writes none, and the player
+goes on showing the whole track's.
+
 ### What the computer has to allow
 
 The stem player needs two things rekordbox does not. When one is missing LINK

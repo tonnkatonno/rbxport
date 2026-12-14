@@ -101,6 +101,11 @@ pub struct StemAddress {
 /// USB), the deck asked the stem player's database for the track, read
 /// `RBX/<id>.<ext>` over NFS, and the mod read `CDJMODS/index.json`, the
 /// track's manifest and its stem files.
+///
+/// [OBS, 2026-12-14, the same deck] At an address of its own, with the same
+/// MAC as ours, the deck mounted `/C/` a second after the stem player
+/// joined, with rekordbox's exports still mounted, and played a track with
+/// its stems from beginning to end.
 #[derive(Debug, Default)]
 pub struct StemPlayer {
     /// The app asked for it. Not taken back while the link is up.
