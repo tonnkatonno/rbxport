@@ -903,6 +903,8 @@ export interface TrackTableProps {
   onImportToCollection?: (ids: readonly string[]) => void;
   /** Analysis Lock › Lock and Unlock. */
   onAnalysisLock?: (ids: readonly string[], on: boolean) => void;
+  /** Generate Stems, and Remove Stems with `on` false. */
+  onStems?: (ids: readonly string[], on: boolean) => void;
   /** Add To Playlist › one of `playlists`. */
   onAddToPlaylist?: (playlist: string, ids: readonly string[]) => void;
   onAddToTagList?: (ids: readonly string[]) => void;
@@ -1044,7 +1046,7 @@ export const TrackTable = memo(function TrackTable({
   libraryGeneration, pendingEdits, pendingRows = 0, onSelectedTracks, onAnalyse,
   onShowInformation, onShowInFinder, onRemoveFromPlaylist, onRemoveFromHistory, onResetPlayCount,
   onRemoveFromCollection, onAutoRelocate, onRelocate, onConvertMemoryCues, readOnly = false,
-  onImportToCollection, onAnalysisLock, onAddToPlaylist, onAddToTagList, onRemoveFromTagList, onExportTrack, onReloadTag,
+  onImportToCollection, onAnalysisLock, onStems, onAddToPlaylist, onAddToTagList, onRemoveFromTagList, onExportTrack, onReloadTag,
   playlists = [], devices = [], deviceMenu,
   players = 0, onLoadTrack, onSelectedRow, filterOpen = false, onToggleFilter, filterBar,
   trafficLight, onTrafficLight, trafficKey = null, artworkMode = "partial", onArtworkMode,
@@ -2461,6 +2463,10 @@ export const TrackTable = memo(function TrackTable({
                 break;
               case "analyse":
                 onAnalyse?.();
+                break;
+              case "generateStems":
+              case "removeStems":
+                onStems?.(ids, action === "generateStems");
                 break;
               case "showInformation":
                 onShowInformation?.(trackMenu.row);

@@ -16,6 +16,8 @@
  */
 export type TrackAction =
   | "analyse"
+  | "generateStems"
+  | "removeStems"
   | "importToCollection"
   | "analysisLock"
   | "analysisUnlock"
@@ -125,12 +127,18 @@ export type MenuRow<A> = MenuEntry<A> | typeof SEPARATOR;
  * Export Track, Reset DJ Play Count and Show information live over such a
  * file; what each does to it there has not been observed [UNKNOWN], so
  * they stay greyed here until it has.
+ *
+ * `Generate Stems` and `Remove Stems` are this application's own: stems for
+ * a CDJ-2000NXS2 with the Stems firmware mod (docs/reference/stems.md).
+ * They leave the library as it is, so they stay live while rekordbox runs.
  */
 export const TRACK_MENU: readonly MenuRow<TrackAction>[] = [
   { label: "Load", action: null, submenu: true },
   SEPARATOR,
   { label: "Import To Collection", action: "importToCollection", needs: "loose" },
   { label: "Analyze Track", action: "analyse" },
+  { label: "Generate Stems", action: "generateStems", needs: "track" },
+  { label: "Remove Stems", action: "removeStems", needs: "track" },
   {
     label: "Analysis Lock",
     action: null,

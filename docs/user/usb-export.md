@@ -164,6 +164,32 @@ other details come from the file's tags. A track the stick never analysed
 takes the stick's BPM and key only. Tracks already in your collection are
 left as they are. The stick is only read.
 
+## Stems for a modded CDJ-2000NXS2
+
+A CDJ-2000NXS2 with the Stems firmware mod can mute a track's drums, bass,
+vocals and the rest separately, when the USB holds the track's stems. They
+are made on this computer by the stem maker (`stemkeszito`), which has to be
+installed.
+
+Select one track or as many as you like, right-click, and choose **Generate
+Stems**. The status bar shows how far it is and has **Stop**; you can go on
+working meanwhile.
+
+- A connected USB that holds the tracks gets their stems at once. Otherwise
+  they go along when the tracks are exported, by Export Track, Export
+  Playlist or SYNC.
+- One track's stems take some 200 MB on the USB, a six-minute track's 300.
+  Sync Manager's space bar does not count them. Tracks whose stems do not fit
+  are named, and the export itself is complete.
+- Only MP3, WAV, AIFF and FLAC files at 44.1 kHz, up to 50 minutes, can have
+  stems. The others are named and left out.
+
+**Remove Stems** takes them off the connected USBs and off later exports. A
+USB that is not connected keeps the ones it has. Generating them again takes
+only the time of writing them.
+
+How it works: [stems reference](../reference/stems.md).
+
 ## Music already on the device
 
 As in rekordbox, a track whose file the library already keeps on the

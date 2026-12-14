@@ -35,6 +35,9 @@ describe("TRACK_MENU", () => {
       "Load",
       "Import To Collection",
       "Analyze Track",
+      // Ours, not rekordbox's.
+      "Generate Stems",
+      "Remove Stems",
       "Analysis Lock",
       "Add To Playlist",
       "Add To Tag List",
@@ -294,6 +297,13 @@ describe("enabled", () => {
     expect(enabled(entry("Analyze Track"), { ...OPEN, readOnly: true })).toBe(false);
   });
 
+  it("offers the stems rows over tracks only, and while rekordbox holds the library too", () => {
+    for (const label of ["Generate Stems", "Remove Stems"]) {
+      expect(enabled(entry(label), { ...OPEN, readOnly: true })).toBe(true);
+      expect(enabled(entry(label), { ...OPEN, loose: true })).toBe(false);
+    }
+  });
+
   it("draws no cloud entry in the track menu either", () => {
     expect(entriesOf(TRACK_MENU).map((e) => e.label)).not.toContain("Cloud Library Sync");
   });
@@ -340,6 +350,8 @@ describe("the Explorer's track menu, against rekordbox's", () => {
   // layout. Over a loose file only: entries rekordbox leaves live whose effect
   // on a file outside the collection has not been observed [UNKNOWN].
   const EVERY_VIEW = ["Load", "Get Info from iTunes", "Auto Load Hot Cue", "Track information"];
+  // Rows rekordbox does not have at all.
+  const OURS = ["Generate Stems", "Remove Stems"];
   const LOOSE_UNOBSERVED = ["Add To Tag List", "Reload Tag", "Export Track", "Reset DJ Play Count", "Show information"];
 
   const rows = trackMenuFor(2, [{ id: "p1", name: "Warm Up" }], [{ id: "/Volumes/USB", name: "USB" }], { explorer: true });
@@ -349,7 +361,7 @@ describe("the Explorer's track menu, against rekordbox's", () => {
 
   it("draws rekordbox's rows, with no Convert Memory Cues to Hot Cues", () => {
     expect(entriesOf(rows).map((e) => e.label)).toEqual([
-      "Load", "Import To Collection", "Analyze Track", "Analysis Lock", "Add To Playlist", "Add To Tag List",
+      "Load", "Import To Collection", "Analyze Track", ...OURS, "Analysis Lock", "Add To Playlist", "Add To Tag List",
       "Reload Tag", "Get Info from iTunes", "Track Type", "Export Track", "Auto Load Hot Cue",
       "Reset DJ Play Count", "Add New Analysis Data", "Remove from Playlist", "Remove from Collection",
       "Remove from History", "Show information", "Show in Finder", "Track information",
@@ -360,7 +372,7 @@ describe("the Explorer's track menu, against rekordbox's", () => {
   });
 
   it("over an imported file, is a track's menu: the one rekordbox draws", () => {
-    const differs = new Set(EVERY_VIEW);
+    const differs = new Set([...EVERY_VIEW, ...OURS]);
     expect(live(false).filter((l) => !differs.has(l))).toEqual(
       REKORDBOX_LIVE.imported.filter((l) => !differs.has(l)),
     );

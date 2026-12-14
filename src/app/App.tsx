@@ -2,6 +2,7 @@ import { ConfirmHost } from "@/components/ConfirmDialog";
 import type { DuplicateAnswer } from "@/components/DuplicateTracksDialog";
 import type { FolderClashAnswer } from "@/lib/folderDrop";
 import { JobQueue, slices, type JobView } from "@/lib/jobQueue";
+import { stemsJob } from "@/lib/stems";
 import { importInSlices, removeInSlices } from "@/lib/bulkJobs";
 import { INITIAL_SYNC, deckStartedPlaying, isFollowing, pressMaster, toggleBeatSync, type SyncState } from "@/lib/syncMaster";
 import { skippedTail } from "@/lib/importSkips";
@@ -2000,6 +2001,19 @@ function AppBody() {
     [report, refuse],
   );
 
+  // Generate Stems and Remove Stems. They change what is on the connected
+  // sticks, so the devices' free space is read again after.
+  const stems = useCallback(
+    (ids: readonly string[], on: boolean) => {
+      if (ids.length === 0) return;
+      jobs.add(stemsJob(ids, on, t, (text, failed) => {
+        (failed ? refuse : report)(text);
+        void getBackend().then((backend) => backend.listDevices()).then(setDevices);
+      }));
+    },
+    [jobs, report, refuse, t],
+  );
+
   // Add To Playlist. Files the Explorer lists that the library does not hold
   // are imported first, as rekordbox's menu offers it over them [OBS 7,
   // Winrig 2026-10-08] and as a file dropped on a playlist already is.
@@ -3102,7 +3116,7 @@ function AppBody() {
     onComment: commentTrack, onResetPlayCount: resetPlayCount, onConvertMemoryCues: convertMemoryCues,
     onRemoveFromCollection: removeFromCollection, onImportToCollection: importToCollection,
     onAutoRelocate: autoRelocate, onRelocate: relocate,
-    onAnalysisLock: analysisLock, onAddToPlaylist: addToPlaylist, onAddToTagList: addToTagList,
+    onAnalysisLock: analysisLock, onStems: stems, onAddToPlaylist: addToPlaylist, onAddToTagList: addToTagList,
     onRemoveFromTagList: removeFromTagList, onReloadTag: reloadTag, onExportTrack: exportTrackTo,
     playlists: menuPlaylists, devices: menuDevices, onEditField: editTrackField,
     onEditBlocked: readOnly ? explainEditLock : undefined, onFocusedRow: openInDeckA,
@@ -3113,7 +3127,7 @@ function AppBody() {
     onDropFilesIntoPlaylist: importDroppedFilesTo, onAnalyseTracks: analyseTracks,
   }), [
     layout, loadTrack, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, resetPlayCount,
-    convertMemoryCues, removeFromCollection, importToCollection, autoRelocate, relocate, analysisLock, addToPlaylist,
+    convertMemoryCues, removeFromCollection, importToCollection, autoRelocate, relocate, analysisLock, stems, addToPlaylist,
     addToTagList, removeFromTagList, reloadTag, exportTrackTo, menuPlaylists, menuDevices,
     editTrackField, readOnly, explainEditLock, pendingEdits, draggedTracks, addDraggedTo,
     removeTracksFromPlaylist, removeTracksFromHistory, reorderPlaylist, importDroppedFilesTo,
@@ -3372,6 +3386,7 @@ function AppBody() {
           onRelocate={relocate}
           onImportToCollection={importToCollection}
           onAnalysisLock={analysisLock}
+          onStems={stems}
           onAddToPlaylist={addToPlaylist}
           onAddToTagList={addToTagList}
           onRemoveFromTagList={removeFromTagList}

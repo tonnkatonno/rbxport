@@ -48,6 +48,7 @@ mod preferences;
 mod browse_settings;
 mod protocol;
 mod relocate;
+pub mod stems;
 mod sync_window;
 mod next_window;
 mod grid_ab;
@@ -668,6 +669,9 @@ pub fn run() {
             commands::eject_device,
             commands::format_device,
             commands::export_tracks_to_device,
+            stems::generate_stems,
+            stems::cancel_stems,
+            stems::remove_stems,
             commands::device_sync_state,
             usb_import::import_usb,
             device_settings::reference_stick_settings,

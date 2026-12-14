@@ -40,6 +40,13 @@ describe("exportSummary", () => {
     );
   });
 
+  it("adds the stems an export carried, also when nothing else changed", () => {
+    const stems = { ready: 5, made: 2, removed: 0, problems: [], stopped: false, error: null };
+    expect(exportSummary("Set", { ...base, upToDate: true, stems })).toBe("Set: Already up to date. Stems written: 2.");
+    expect(exportSummary("Set", { ...base, tracks: 3, stems })).toContain("Stems written: 2.");
+    expect(exportSummary("Set", { ...base, upToDate: true, stems: { ...stems, made: 0 } })).toBe("Set: Already up to date.");
+  });
+
   it("distinguishes a no-op from retained and converted updates", () => {
     expect(exportSummary("Set", { ...base, upToDate: true })).toBe("Set: Already up to date.");
     const summary = exportSummary("Set", { ...base, keptExisting: 2, converted: 3, warnings: [{ title: "Review missing sources" }] });

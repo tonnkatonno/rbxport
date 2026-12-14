@@ -19,6 +19,7 @@ import type {
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
+  StemsProgress, StemsReport, StickStems,
 } from "./types";
 import { TREE_ROOT } from "./types";
 import { applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
@@ -907,6 +908,15 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const exportListeners = new Set<(progress: ExportProgress) => void>();
   const exportJobs = new Map<string, ExportProgress>();
   const cancelledExports = new Set<string>();
+  const stemsListeners = new Set<(progress: StemsProgress) => void>();
+  let stemsStopped = false;
+  const noStems: StemsReport = { ready: 0, made: 0, removed: 0, problems: [], stopped: false, error: null };
+  /** What a run over `tracks` did on each stick that holds any of them on its own. */
+  const stemsOnSticks = (tracks: readonly string[], did: (count: number) => Partial<StemsReport>): StickStems[] =>
+    devices.flatMap((device) => {
+      const held = tracks.filter((id) => looseTracks.get(device.path)?.has(id)).length;
+      return held > 0 ? [{ name: device.name, report: { ...noStems, ...did(held) } }] : [];
+    });
   const tellExport = (path: string, state: ExportProgress["state"], done = 0, total = 100) => {
     const progress: ExportProgress = { path, state, done, total, title: "" };
     exportJobs.set(path, progress);
@@ -2371,6 +2381,26 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       looseTracks.set(destination, loose);
       return mockExport(destination, () => writeTo(device, (syncSelections.get(destination) ?? []).map(p => p.libraryId), defaults));
     },
+    // Every track works out, one after another, unless Stop comes first.
+    generateStems: async (tracks) => {
+      stemsStopped = false;
+      let done = 0;
+      const tell = () => { for (const listener of stemsListeners) listener({ done, total: tracks.length }); };
+      tell();
+      while (done < tracks.length) {
+        await wait(undefined);
+        if (stemsStopped) break;
+        done += 1;
+        tell();
+      }
+      return {
+        tracks: { ...noStems, ready: done, made: done, stopped: done < tracks.length },
+        sticks: stemsOnSticks(tracks.slice(0, done), (count) => ({ ready: count, made: count })),
+      };
+    },
+    cancelStems: () => { stemsStopped = true; return Promise.resolve(); },
+    removeStems: (tracks) => wait(stemsOnSticks(tracks, (count) => ({ removed: count }))),
+    onStemsProgress: (listener) => { stemsListeners.add(listener); return () => { stemsListeners.delete(listener); }; },
 
     // No windows in a browser: the shell draws the manager over itself.
     openReportWindow: () => wait(false),

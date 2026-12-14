@@ -650,6 +650,19 @@ export interface Backend {
   exportTracksToDevice(tracks: string[], destination: string, defaults?: StickDefaults, compatibilityFormat?: "wav" | "aiff" | "mp3"): Promise<ExportReport>;
 
   /**
+   * Generate Stems: stems for a CDJ-2000NXS2 with the Stems firmware mod.
+   * Made on this computer, then written to the connected sticks that hold
+   * the tracks; an export takes them along to the others.
+   */
+  generateStems(tracks: string[]): Promise<StemsRun>;
+  /** Stops it; the tracks already done keep their stems. */
+  cancelStems(): Promise<void>;
+  /** Remove Stems: off the connected sticks, and off later exports. */
+  removeStems(tracks: string[]): Promise<StickStems[]>;
+  /** How far Generate Stems is. Returns its own unsubscribe. */
+  onStemsProgress(listener: (progress: StemsProgress) => void): () => void;
+
+  /**
    * rekordbox's reference browse categories and sort options: what a
    * fresh export writes when the Preferences window has not changed them.
    */
@@ -1624,6 +1637,48 @@ export interface ExportReport {
   failed: string[];
   /** Whether the export read back correctly with the independent parser. */
   verified: boolean;
+  /** The stems written with it; null when the stick has nothing to do with stems. */
+  stems?: StemsReport | null;
+}
+
+/** A track that did not get its stems; `reason` is one of docs/reference/stems.md's. */
+export interface StemProblem {
+  title: string;
+  reason: string;
+  detail: string;
+}
+
+/** What one run of the stem maker did. */
+export interface StemsReport {
+  /** Tracks that have their stems now. */
+  ready: number;
+  /** How many of those this run made; the rest had them already. */
+  made: number;
+  /** Tracks whose stems Remove Stems took off. */
+  removed: number;
+  problems: StemProblem[];
+  /** Stop was pressed before every track had its turn. */
+  stopped: boolean;
+  /** Why the run ended early, or did not start. */
+  error: string | null;
+}
+
+/** What became of the stems on one connected stick. */
+export interface StickStems {
+  name: string;
+  report: StemsReport;
+}
+
+/** What Generate Stems did: to the tracks, then on the sticks that hold them. */
+export interface StemsRun {
+  tracks: StemsReport;
+  sticks: StickStems[];
+}
+
+/** Tracks separated and written so far, of all of them. */
+export interface StemsProgress {
+  done: number;
+  total: number;
 }
 
 /** What one destination got out of a sync: its report, or why it got none. */
@@ -1827,7 +1882,8 @@ export interface ExportProgress {
   bytesPerSecond?: number;
   jobId?: string;
   sequence?: number;
-  unit?: "tracks" | "bytes" | "milliseconds" | "";
+  /** `stems` counts tracks too: a run that only writes or removes stems. */
+  unit?: "tracks" | "bytes" | "milliseconds" | "stems" | "";
   bytesDone?: number;
   bytesTotal?: number;
   /** With a bytes or milliseconds event: tracks before this one, and in the stage. */
@@ -1841,7 +1897,7 @@ export interface ExportProgress {
   upToDate?: boolean;
   path: string;
   warningsCount?: number;
-  state: "preparing" | "planning" | "recovering" | "checking" | "converting" | "copying" | "database" | "verifying" | "publishing" | "finalizing" | "ejecting" | "done" | "failed" | "cancelled";
+  state: "preparing" | "planning" | "recovering" | "checking" | "converting" | "copying" | "database" | "verifying" | "publishing" | "finalizing" | "stems" | "ejecting" | "done" | "failed" | "cancelled";
   done: number;
   total: number;
   title: string;

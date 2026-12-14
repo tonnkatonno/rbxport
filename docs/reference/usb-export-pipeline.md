@@ -242,7 +242,7 @@ manifest, and re-ticks the playlists the stick was last synced with.
   older job, or an older sequence of the same job, is ignored.
 - **States.** `preparing`, `recovering`, `planning`, `checking`,
   `converting`, `copying`, `database`, `verifying`, `publishing`,
-  `finalizing`, `ejecting`, then `done`, `failed`, or `cancelled`.
+  `finalizing`, `stems`, `ejecting`, then `done`, `failed`, or `cancelled`.
   `stageLabel` in `src/lib/exportProgress.ts` names each one; `done` reads
   "Already up to date", "Export complete", or "Export complete with
   warnings".
@@ -258,7 +258,7 @@ manifest, and re-ticks the playlists the stick was last synced with.
 - **Stop.** `StopExport` calls `cancelExport(path)`. A Stop button is shown
   while `canStopExport(job)` is true, which follows the backend's
   `canCancel`: `preparing`, `planning`, `checking`, `converting`, `copying`,
-  and `database`. Stop All cancels every job that can still stop. See
+  `database`, and `stems`. Stop All cancels every job that can still stop. See
   [cancel](#on-cancel).
 - **Errors.** A failed command rejects with a plain `{ kind, message, detail }`
   object (`AppError`). `src/lib/errorMessage.ts` turns that into text.
@@ -321,6 +321,9 @@ shared cache is pruned.
   `export_progress()`. Repeated events of the same stage and unit within
   100 ms are dropped; a new stage, unit, or terminal state is sent at once.
   `canCancel` is computed from the stage.
+- On success it runs `stems::after_export`, for a stick that has
+  [stems](stems.md) or gets some. The export is complete by then, and
+  trouble with the stems is only reported.
 - On success it updates the job with `upToDate`, counters, and
   `warningsCount`.
 - Errors pass through `disconnected_during_export`. If the export failed and

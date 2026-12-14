@@ -2,6 +2,8 @@
  * Long library operations (adding hundreds of tracks to a playlist, removing
  * them from the collection) run one after another through this queue, so the
  * status bar can show what is running and what is waiting, and stop either.
+ * A job that has nothing to do with the others' work goes in a lane of its
+ * own (`lane`), and runs beside them.
  *
  * Kept apart from React so the ordering and stopping are testable without a
  * component. A job does its work in slices and calls `update` between them;
@@ -49,11 +51,14 @@ export interface JobSpec {
   stoppable?: boolean;
   /** Defaults to false. */
   holdsAnalysis?: boolean;
+  /** Jobs of one lane run one after another, lanes side by side. Left out: the library operations' lane. */
+  lane?: string;
   run: (context: JobContext) => Promise<void>;
 }
 
 interface Entry {
   view: JobView;
+  lane: string;
   run: JobSpec["run"];
   abort: AbortController;
 }
@@ -63,7 +68,7 @@ export class JobQueue {
   private snapshot: readonly JobView[] = [];
   private listeners = new Set<() => void>();
   private next = 1;
-  private working = false;
+  private working = new Set<string>();
 
   /** `onError` hears a job that threw; the queue goes on to the next one. */
   constructor(private readonly onError: (job: JobView, error: unknown) => void = () => undefined) {}
@@ -77,17 +82,19 @@ export class JobQueue {
 
   add(spec: JobSpec): number {
     const id = this.next++;
+    const lane = spec.lane ?? "";
     this.entries.push({
       view: {
         id, label: spec.label, done: 0, total: spec.total ?? 0, state: "queued",
         target: spec.target ?? null, pendingRows: spec.pendingRows ?? 0,
         stoppable: spec.stoppable ?? true, holdsAnalysis: spec.holdsAnalysis ?? false,
       },
+      lane,
       run: spec.run,
       abort: new AbortController(),
     });
     this.publish();
-    void this.drain();
+    void this.drain(lane);
     return id;
   }
 
@@ -133,12 +140,12 @@ export class JobQueue {
     this.listeners.forEach((listener) => listener());
   }
 
-  private async drain(): Promise<void> {
-    if (this.working) return;
-    this.working = true;
+  private async drain(lane: string): Promise<void> {
+    if (this.working.has(lane)) return;
+    this.working.add(lane);
     try {
       for (;;) {
-        const entry = this.entries.find((e) => e.view.state === "queued");
+        const entry = this.entries.find((e) => e.lane === lane && e.view.state === "queued");
         if (!entry) return;
         entry.view = { ...entry.view, state: "running" };
         this.publish();
@@ -158,7 +165,7 @@ export class JobQueue {
         this.publish();
       }
     } finally {
-      this.working = false;
+      this.working.delete(lane);
     }
   }
 }

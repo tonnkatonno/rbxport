@@ -2200,6 +2200,43 @@ fn set_export_failure<R: tauri::Runtime>(
     }
 }
 
+/// Runs `work` on a stick as an export of its own, so nothing else writes to
+/// it or ejects it meanwhile, and says it is done. `work` is told whether it
+/// was stopped, and reports how many tracks' stems are done, of how many, and
+/// the title of the one it is on.
+pub(crate) fn on_reserved_stick<R: tauri::Runtime, T>(
+    app: &tauri::AppHandle<R>,
+    stick: &std::path::Path,
+    work: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(usize, usize, &str)) -> T,
+) -> AppResult<T> {
+    let path = stick.to_string_lossy().into_owned();
+    if EXPORT_CANCEL.lock().is_ok_and(|jobs| jobs.contains_key(&path)) {
+        return Err(AppError::new(ErrorKind::ReadOnly, "This USB is being exported to."));
+    }
+    let reservation = reserve_export(app, stick)?;
+    let show = |state: &'static str, done: usize, total: usize, title: &str| {
+        let Some(job) = EXPORT_PROGRESS.lock().ok().and_then(|mut jobs| {
+            let job = jobs.get_mut(&path)?;
+            job.state = state;
+            job.unit = "stems";
+            job.sequence += 1;
+            job.can_cancel = state == "stems";
+            job.done = u32::try_from(done).unwrap_or(u32::MAX);
+            job.total = u32::try_from(total).unwrap_or(u32::MAX);
+            title.clone_into(&mut job.title);
+            job.elapsed_ms = u64::try_from(reservation.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Some(job.clone())
+        }) else { return };
+        let _ = tauri::Emitter::emit(app, "export:progress", job);
+    };
+    let result = work(
+        &|| reservation.cancel.load(std::sync::atomic::Ordering::Relaxed),
+        &mut |done, total, title| show("stems", done, total, title),
+    );
+    show("done", 0, 0, "");
+    Ok(result)
+}
+
 #[tauri::command]
 pub fn cancel_export(path: &str) {
     if let Ok(jobs) = EXPORT_CANCEL.lock() {
@@ -2328,7 +2365,7 @@ fn write_export_registered<R: tauri::Runtime>(
             copied: details.map_or(0, |p| u32::try_from(p.copied).unwrap_or(u32::MAX)),
             converted: details.map_or(0, |p| u32::try_from(p.converted).unwrap_or(u32::MAX)),
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            can_cancel: matches!(state, "preparing" | "planning" | "checking" | "copying" | "converting" | "database"),
+            can_cancel: matches!(state, "preparing" | "planning" | "checking" | "copying" | "converting" | "database" | "stems"),
             up_to_date: false,
             warnings_count: 0,
         };
@@ -2350,7 +2387,16 @@ fn write_export_registered<R: tauri::Runtime>(
         &mut |phase| emit(phase, 0, String::new(), None),
         &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
     )
-    .map_err(|error| disconnected_during_export(destination, error));
+    .map_err(|error| disconnected_during_export(destination, error))
+    .map(|mut report| {
+        report.stems = crate::stems::after_export(
+            app,
+            destination,
+            &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
+            &mut |p| emit("stems", u32::try_from(p.done).unwrap_or(u32::MAX), p.title.clone(), Some(p)),
+        );
+        report
+    });
     let cancelled = result.as_ref().err().is_some_and(|e| matches!(e.kind, ErrorKind::Cancelled));
     emit(if result.is_ok() { "done" } else if cancelled { "cancelled" } else { "failed" }, if result.is_ok() { total } else { done.get() },
         result.as_ref().err().map_or_else(String::new, |e| e.message.clone()), None);
@@ -2464,6 +2510,7 @@ fn write_export_with_phase(
         skipped: report.skipped,
         failed: report.failed,
         verified: report.verified,
+        stems: None,
     })
 }
 
@@ -2508,7 +2555,7 @@ pub async fn list_devices() -> AppResult<Vec<DeviceDto>> {
 /// `rb_LocalFolderPath`, then `OrgFolderPath` — are tried in turn, and
 /// the first that exists is the source. None existing leaves `FolderPath`,
 /// so the export reports the track as skipped under the name the row gives.
-fn source_audio(folder_path: &str, alternates: &[String]) -> std::path::PathBuf {
+pub(crate) fn source_audio(folder_path: &str, alternates: &[String]) -> std::path::PathBuf {
     let first = std::path::PathBuf::from(folder_path);
     if first.is_file() {
         return first;

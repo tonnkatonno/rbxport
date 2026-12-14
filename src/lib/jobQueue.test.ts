@@ -19,6 +19,24 @@ describe("JobQueue", () => {
     expect(queue.getSnapshot()).toEqual([]);
   });
 
+  it("runs another lane's jobs beside them, and that lane's own one at a time", async () => {
+    const queue = new JobQueue();
+    const log: string[] = [];
+    const releases: (() => void)[] = [];
+    const hold = (label: string) => ({
+      label, run: async () => { log.push(label); await new Promise<void>((r) => { releases.push(r); }); },
+    });
+    queue.add({ ...hold("stems 1"), lane: "stems" });
+    queue.add({ ...hold("stems 2"), lane: "stems" });
+    queue.add(hold("import"));
+    await settle();
+    expect(log).toEqual(["stems 1", "import"]);
+    releases[0]?.();
+    await settle();
+    expect(log).toEqual(["stems 1", "import", "stems 2"]);
+    expect(queue.getSnapshot().map((j) => [j.label, j.state])).toEqual([["stems 2", "running"], ["import", "running"]]);
+  });
+
   it("stops a running job through its signal and drops a waiting one outright", async () => {
     const queue = new JobQueue();
     let sliceCount = 0;

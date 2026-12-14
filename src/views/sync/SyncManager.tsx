@@ -33,6 +33,7 @@ import { startWindowDrag, toggleWindowMaximise } from "@/lib/windowDrag";
 import { usePreferences } from "@/store/usePreferences";
 import { useExportProgress } from "@/store/useExportProgress";
 import { canStopExport, isExportActive } from "@/lib/exportProgress";
+import { exportedStems } from "@/lib/stems";
 import { ExportProgressDetails } from "@/components/ExportProgressDetails";
 import { FormatDeviceDialog } from "./FormatDeviceDialog";
 import { MissingFilesDialog } from "./MissingFilesDialog";
@@ -743,6 +744,7 @@ export function SyncManager({ windowed = false, onClose, onSynced, onReady, onOp
             : warning.reason === "analysis-stale" ? t("{track}: audio changed; reanalyze it before exporting waveforms and cues", { track: warning.title })
             : t("{track}: could not update; existing USB version kept", { track: warning.title })}${warning.detail ? ` · ${warning.detail}` : ""}`),
           ...(r.report && !r.report.verified ? [`${nameOf(r.path)}: ${t("The written library did not read back correctly.")}`] : []),
+          ...exportedStems(r.report?.stems, t).map(line => `${nameOf(r.path)}: ${line}`),
         ]));
         // A track that could not be written does not stop the sync; tell the
         // user which ones were left out and why.

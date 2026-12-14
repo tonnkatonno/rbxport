@@ -455,6 +455,9 @@ pub struct ExportReportDto {
     pub failed: Vec<String>,
     /// Whether the export read back correctly with the independent parser.
     pub verified: bool,
+    /// The stems written with it; none when the stick has nothing to do with
+    /// stems. Trouble with them leaves the export itself complete.
+    pub stems: Option<crate::stems::StemsReportDto>,
 }
 
 /// What one destination got out of a sync: its report, or why it got none.

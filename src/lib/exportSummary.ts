@@ -1,3 +1,6 @@
+import type { StemsReport } from "@/ipc/types";
+import { exportedStems } from "./stems";
+
 /**
  * What to say when an export finishes.
  *
@@ -19,6 +22,7 @@ export interface ExportCounts {
   keptExisting?: number;
   converted?: number;
   warnings?: readonly { title: string }[];
+  stems?: StemsReport | null;
 }
 
 function plural(count: number, noun: string): string {
@@ -27,7 +31,8 @@ function plural(count: number, noun: string): string {
 
 export function exportSummary(name: string, report: ExportCounts, t: (text: string, values?: Readonly<Record<string, string | number>>) => string = (text, values) => text.replace(/\{(\w+)\}/g, (placeholder, key: string) => String(values?.[key] ?? placeholder))): string {
   const warnings = report.warnings ?? [];
-  if (report.upToDate && warnings.length === 0) return `${name}: ${t("Already up to date")}.`;
+  const stems = exportedStems(report.stems, t);
+  if (report.upToDate && warnings.length === 0) return `${name}: ${[t("Already up to date"), ...stems].join(". ")}.`;
   const copied = Math.max(0, report.tracks - report.reused);
   const parts = [
     `${name}: Updated ${plural(copied, "track")}`,
@@ -46,5 +51,6 @@ export function exportSummary(name: string, report: ExportCounts, t: (text: stri
   if ((report.keptExisting ?? 0) > 0) parts.push(t("{count} existing versions kept", { count: report.keptExisting ?? 0 }));
   if ((report.converted ?? 0) > 0) parts.push(t("{count} tracks converted", { count: report.converted ?? 0 }));
   if (warnings.length > 0) parts.push(`${t("Export complete with warnings")}: ${warnings.map(w => w.title).join(", ")}`);
+  parts.push(...stems);
   return `${parts.join(". ")}.`;
 }

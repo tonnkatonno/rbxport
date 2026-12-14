@@ -26,7 +26,7 @@ export function ExportProgressDetails({ job, name, buttonClass }: { job: ExportP
   const elapsed = (job.elapsedMs ?? 0) + sinceUpdate;
   // The track this file belongs to, where the stage goes track by track.
   const position = (job.tracksTotal ?? 0) > 0 ? { done: (job.tracksDone ?? 0) + 1, total: job.tracksTotal ?? 0 }
-    : job.unit === "tracks" && ["planning", "copying"].includes(job.state) && job.total > 0 ? { done: Math.min(job.total, job.done + 1), total: job.total }
+    : (job.state === "stems" || job.unit === "tracks" && ["planning", "copying"].includes(job.state)) && job.total > 0 ? { done: Math.min(job.total, job.done + 1), total: job.total }
     : undefined;
   const stage = [stageLabel(job, t), position ? t("Track {done} of {total}", position) : ""].filter(Boolean).join(" · ");
   // A failed export's title is its error, which Sync Manager shows itself.

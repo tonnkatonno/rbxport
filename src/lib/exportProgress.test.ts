@@ -28,6 +28,13 @@ describe("export stage feedback", () => {
       expect(isExportActive({ ...job, state })).toBe(true);
     }
   });
+  it("measures the stems stage by its tracks, and lets it be stopped", () => {
+    const stems = { ...job, state: "stems" as const, unit: "stems" as const, done: 3, total: 12, canCancel: true };
+    expect(stagePercent(stems)).toBe(25);
+    expect([isExportActive(stems), canStopExport(stems)]).toEqual([true, true]);
+    // A run that only wrote stems exported nothing.
+    expect(stageLabel({ ...stems, state: "done" }, (text) => text)).toBe("Stems up to date");
+  });
   it("disables stopping once publication has started", () => {
     expect(canStopExport({ ...job, state: "publishing", canCancel: false })).toBe(false);
     expect(canStopExport({ ...job, canCancel: true })).toBe(true);

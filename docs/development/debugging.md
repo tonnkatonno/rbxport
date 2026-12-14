@@ -28,6 +28,7 @@ app name in the status bar still opens the current log file itself.
 | `RBXPORT_LOG_DIR` | Overrides the log directory. |
 | `RBXPORT_TEST` / `RB_LITE_TEST` | Refuses installed-library writes; does not create a fixture. |
 | `RBXPORT_OPTIONS` | Names an options file, used by private harnesses to select a fixture library. |
+| `RBXPORT_STEM_TOOL` | Names the [stem maker](../reference/stems.md) to run instead of `~/.local/bin/stemkeszito`. |
 | `E2E_PORT` | Selects the Playwright dev-server port; the production preview uses the next port. |
 | `RBXPORT_PRIVATE_REPO` | Overrides the private test checkout location. |
 | `ATEMU_DIR` | Selects the emulator checkout for private firmware harnesses. |
