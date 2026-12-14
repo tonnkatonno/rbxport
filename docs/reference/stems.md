@@ -83,8 +83,9 @@ and then, and once it had, it loaded nothing from `rekordbox` any more. So
 while LINK is on the network adapter has a second address, taken from the top of
 the network (`192.168.1.254` and down) after asking whether a device has it.
 NetworkManager adds it to the running connection and takes it off when LINK
-stops or rbxport quits. It is a single host's (`/32`), so the computer goes on
-sending from the address it had. An adapter that already has a second address in
+stops or rbxport quits. One left by an rbxport that was killed is taken over by
+the next, and is gone at the next reconnect in any case. It is a single host's
+(`/32`), so the computer goes on sending from the address it had. An adapter that already has a second address in
 the network is left alone and that one used, which is also the way without
 NetworkManager.
 

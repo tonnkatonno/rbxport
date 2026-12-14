@@ -18,10 +18,13 @@
 //! network, so nothing else on the computer notices: there is no second
 //! route to the network, and everything goes on being sent from the address
 //! it was sent from. The connection as it is saved stays as it was, so the
-//! address is gone at the next reconnect whatever happens to us. Where there
-//! is no `NetworkManager` the address has to be there already.
+//! address is gone at the next reconnect whatever happens to us. Until then
+//! one left behind by a run that was killed is known by a note ([`Note`]) and
+//! taken over by the next. Where there is no `NetworkManager` the address has
+//! to be there already.
 
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
@@ -101,11 +104,63 @@ struct Added {
     holders: usize,
 }
 
+impl Added {
+    fn new(interface: &Interface, address: Ipv4Addr) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self { id, adapter: interface.name.clone(), address, holders: 1 }
+    }
+
+    fn take_off(self) {
+        match change(&self.adapter, '-', self.address) {
+            Ok(()) => tracing::info!(adapter = %self.adapter, address = %self.address, "the stem player's address taken off the adapter"),
+            Err(error) => tracing::warn!(adapter = %self.adapter, address = %self.address, %error, "the stem player's address could not be taken off the adapter; it goes at the next reconnect"),
+        }
+        Note::forget(&self.adapter, self.address);
+    }
+}
+
 /// The addresses this process has added. Held while one is being added or
 /// taken off, so LINK turned off and on again at once finds the address
 /// either there or gone, and never going.
 static ADDED: Mutex<Vec<Added>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// The address we last added, written down for as long as it is there: a run
+/// that is killed takes nothing off, and the next one has to know the address
+/// for ours and not the adapter's own. It is kept in the login's own folder,
+/// which is gone after a restart, as the address is; without one nothing is
+/// written, and such an address stays until the next reconnect.
+struct Note;
+
+impl Note {
+    fn path() -> Option<PathBuf> {
+        let folder = std::env::var_os("XDG_RUNTIME_DIR").filter(|folder| !folder.is_empty())?;
+        Some(PathBuf::from(folder).join("rbxport-link-address"))
+    }
+
+    fn text(adapter: &str, address: Ipv4Addr) -> String {
+        format!("{adapter} {address}\n")
+    }
+
+    fn write(adapter: &str, address: Ipv4Addr) {
+        let Some(path) = Self::path() else { return };
+        if let Err(error) = std::fs::write(&path, Self::text(adapter, address)) {
+            tracing::debug!(path = %path.display(), %error, "the stem player's address could not be written down");
+        }
+    }
+
+    fn names(adapter: &str, address: Ipv4Addr) -> bool {
+        Self::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| text == Self::text(adapter, address))
+    }
+
+    fn forget(adapter: &str, address: Ipv4Addr) {
+        if let Some(path) = Self::path().filter(|_| Self::names(adapter, address)) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 /// The stem player's address, for as long as this is held. One we added to
 /// the adapter is taken off it again when the last holder drops it.
@@ -140,22 +195,14 @@ impl Drop for Held {
                 return;
             }
         }
-        let one = added.swap_remove(at);
-        match change(&one.adapter, '-', one.address) {
-            Ok(()) => tracing::info!(adapter = %one.adapter, address = %one.address, "the stem player's address taken off the adapter"),
-            Err(error) => tracing::warn!(adapter = %one.adapter, address = %one.address, %error, "the stem player's address could not be taken off the adapter; it goes at the next reconnect"),
-        }
+        added.swap_remove(at).take_off();
     }
 }
 
 /// Takes off every address this process has added, held or not: for an
 /// application that ends with LINK on.
 pub fn give_back() {
-    for one in ADDED.lock().drain(..) {
-        if let Err(error) = change(&one.adapter, '-', one.address) {
-            tracing::warn!(adapter = %one.adapter, address = %one.address, %error, "the stem player's address could not be taken off the adapter; it goes at the next reconnect");
-        }
-    }
+    ADDED.lock().drain(..).for_each(Added::take_off);
 }
 
 /// Finds the stem player an address beside `interface`'s, adding one to the
@@ -164,21 +211,27 @@ pub fn give_back() {
 pub fn hold(interface: &Interface) -> Result<Held, String> {
     let mut added = ADDED.lock();
     if let Some(address) = beside(interface, &network_interfaces()) {
-        let ours = added.iter_mut().find(|one| one.adapter == interface.name && one.address == address);
+        let ours = if let Some(one) = added.iter_mut().find(|one| one.adapter == interface.name && one.address == address) {
+            one.holders += 1;
+            Some(one.id)
+        } else if Note::names(&interface.name, address) {
+            let one = Added::new(interface, address);
+            let id = one.id;
+            added.push(one);
+            Some(id)
+        } else {
+            None
+        };
         tracing::debug!(adapter = %interface.name, %address, ours = ours.is_some(), "the adapter has an address for the stem player");
-        return Ok(Held {
-            address,
-            added: ours.map(|one| {
-                one.holders += 1;
-                one.id
-            }),
-        });
+        return Ok(Held { address, added: ours });
     }
     // One of ours that is no longer there went with a reconnect.
     added.retain(|one| one.adapter != interface.name);
     let address = add(interface)?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    added.push(Added { id, adapter: interface.name.clone(), address, holders: 1 });
+    Note::write(&interface.name, address);
+    let one = Added::new(interface, address);
+    let id = one.id;
+    added.push(one);
     Ok(Held { address, added: Some(id) })
 }
 
