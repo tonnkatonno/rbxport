@@ -30,6 +30,8 @@ rbl-dbserver = { path = "../rbl-dbserver" }
 rbl-index = { path = "../rbl-index" }
 rbl-nfs = { path = "../rbl-nfs" }
 rbl-prolink = { path = "../rbl-prolink" }
+# The stem bank's index, which says which tracks have stems.
+serde_json = { workspace = true }
 # `all` for the interface pins (`IP_BOUND_IF`, `SO_BINDTODEVICE`).
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = { workspace = true }
@@ -45,6 +47,5 @@ system-configuration-sys = "0.6"
 rbl-analysis = { path = "../rbl-analysis" }
 rbl-audio = { path = "../rbl-audio" }
 rbl-fakecdj = { path = "../rbl-fakecdj" }
-serde_json = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }

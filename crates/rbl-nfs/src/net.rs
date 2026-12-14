@@ -226,6 +226,11 @@ impl Bound {
         self.server.is_mounted(host)
     }
 
+    /// Whether `host` has the export called `export` mounted.
+    pub fn has_mounted(&self, export: &str, host: std::net::Ipv4Addr) -> bool {
+        self.server.has_mounted(export, host)
+    }
+
     /// The hosts with an export mounted.
     pub fn mounted_hosts(&self) -> Vec<std::net::Ipv4Addr> {
         self.server.mounted_hosts()

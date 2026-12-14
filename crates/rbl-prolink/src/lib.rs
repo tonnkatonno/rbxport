@@ -1143,6 +1143,26 @@ pub const TRACK_TYPE_REKORDBOX: u8 = 0x01;
 /// `from_device` is our device number (`0x11` as rekordbox), `to_device` the
 /// player number to load onto, `track_id` the library ID.
 pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: u32) -> Vec<u8> {
+    load_track_command_from(name, from_device, to_device, from_device, SLOT_REKORDBOX, track_id)
+}
+
+/// The same command naming another source: `source_device`'s `source_slot`
+/// rather than our own rekordbox slot. What Beat Link sends to have a player
+/// load a track off another player's USB, and what loads a track from the
+/// stem player's USB ([`player_status`]).
+///
+/// [OBS, 2026-12-14, CDJ-2000NXS2 1.87] Sent from rekordbox's number with a
+/// present player's USB as the source, the player acknowledges and opens a
+/// database session to that player; with rekordbox's own number and the USB
+/// slot it acknowledges and does nothing.
+pub fn load_track_command_from(
+    name: &str,
+    from_device: u8,
+    to_device: u8,
+    source_device: u8,
+    source_slot: u8,
+    track_id: u32,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(LOAD_TRACK_LEN);
     write_status_header(&mut out, LOAD_TRACK_KIND, name);
     // 0x1f..0x24: 01, subtype, our number, then the length of what follows.
@@ -1153,8 +1173,8 @@ pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: 
         0x00,
         0x00,
         0x00,
-        from_device,
-        SLOT_REKORDBOX,
+        source_device,
+        source_slot,
         TRACK_TYPE_REKORDBOX,
         0x00,
     ]);
@@ -1167,6 +1187,120 @@ pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: 
     out[0x40] = to_device.saturating_sub(1);
     out[0x4b] = 0x32;
     debug_assert_eq!(out.len(), LOAD_TRACK_LEN);
+    out
+}
+
+/// The model name the stem player announces. A player's own, so nothing about
+/// it is new to the firmware: [OBS, 2026-12-14] a CDJ-2000NXS2 on 1.87 counts
+/// a second `CDJ-2000NXS2` at rekordbox's address as a peer, mounts its USB
+/// export and asks it for its media.
+pub const STEM_PLAYER_NAME: &str = "CDJ-2000NXS2";
+
+/// The slot of a player's USB, in a status packet, a media query and a Load
+/// Track command.
+pub const SLOT_USB: u8 = 0x03;
+
+/// A player's keep-alive (`kind 06`) as a CDJ-2000NXS2 on 1.87 sends it:
+/// generation `02`, type `01`, last byte `20` (captured 2026-12-14).
+pub fn player_keep_alive(name: &str, device_number: u8, mac: [u8; 6], ip: Ipv4Addr, peers: u8) -> Vec<u8> {
+    let mut out = KeepAlive {
+        name: name.to_owned(),
+        device_number,
+        device_type: DeviceType::Cdj,
+        mac,
+        ip,
+        peers,
+        generation: 0x02,
+    }
+    .encode();
+    if let Some(last) = out.last_mut() {
+        *last = 0x20;
+    }
+    out
+}
+
+/// Byte length of a CDJ-2000NXS2's status packet.
+pub const PLAYER_STATUS_LEN: usize = 0x124;
+
+/// The status (`kind 0a`) of an idle player with a USB in and nothing loaded:
+/// a CDJ-2000NXS2's own packet on 1.87 (captured 2026-12-14) with the deck
+/// emptied and the USB marked present. `counter` is the packet counter at
+/// `0xc8`, which a player counts up by one per packet.
+///
+/// The bytes that say what the player holds: `0x6f` USB (`00` loaded, `04`
+/// none), `0x73` SD (`04` none), `0x7b` play state (`00` no track). The rest
+/// is what the captured player sent while paused, with its track, tempo and
+/// beat fields cleared.
+pub fn player_status(name: &str, device_number: u8, counter: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PLAYER_STATUS_LEN);
+    write_status_header(&mut out, PLAYER_STATUS_KIND, name);
+    out.resize(PLAYER_STATUS_LEN, 0);
+    let fixed: [(usize, u8); 39] = [
+        (0x1f, 0x01), (0x20, 0x05), (0x22, 0x01), (0x37, 0x32), (0x47, 0x01), (0x68, 0x01),
+        // USB and SD activity idle; USB local `00` (in), SD local `04` (none).
+        (0x6a, 0x04), (0x6b, 0x04), (0x6f, 0x00), (0x73, 0x04),
+        // Firmware version, as text.
+        (0x7c, b'1'), (0x7d, b'.'), (0x7e, b'8'), (0x7f, b'7'),
+        // Flags: not playing, not master, not synced, not on air.
+        (0x89, 0x84), (0x8a, 0xff), (0x8b, 0xfe),
+        // Pitch at zero, no tempo, no beat.
+        (0x8d, 0x10), (0x90, 0x7f), (0x91, 0xff), (0x92, 0xff), (0x93, 0xff),
+        (0x94, 0x7f), (0x95, 0xff), (0x96, 0xff), (0x97, 0xff), (0x99, 0x10), (0x9f, 0xff),
+        (0xa0, 0xff), (0xa1, 0xff), (0xa2, 0xff), (0xa3, 0xff), (0xa4, 0x01), (0xa5, 0xff),
+        (0xb6, 0x01), (0xc1, 0x10), (0xc5, 0x10), (0xcc, 0x1f), (0xcd, 0x03),
+    ];
+    for (at, value) in fixed {
+        if let Some(byte) = out.get_mut(at) {
+            *byte = value;
+        }
+    }
+    for (at, value) in [(0x21, device_number), (0x24, device_number), (0x113, 0x15), (0x11d, 0x10), (0x11e, 0x32)] {
+        if let Some(byte) = out.get_mut(at) {
+            *byte = value;
+        }
+    }
+    if let Some(field) = out.get_mut(0xc8..0xcc) {
+        field.copy_from_slice(&counter.to_be_bytes());
+    }
+    out
+}
+
+/// A player's answer to a media query about its USB (`kind 06`, 192 bytes):
+/// the layout of [`MediaResponse`], with the subtype a player sends (`00`),
+/// a creation date and the sizes a stick has.
+///
+/// [OBS, 2026-12-14, CDJ-2000NXS2 1.87] After this answer the player goes on
+/// to open a database session to the device it asked about.
+pub fn player_media_response(
+    name: &str,
+    device_number: u8,
+    slot: u8,
+    media_name: &str,
+    tracks: u16,
+    playlists: u16,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MEDIA_RESPONSE_LEN);
+    write_status_header(&mut out, 0x06, name);
+    out.extend_from_slice(&[0x01, 0x00, device_number]);
+    out.extend_from_slice(&u16::try_from(MEDIA_RESPONSE_LEN - 0x24).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(&u32::from(device_number).to_be_bytes());
+    out.extend_from_slice(&u32::from(slot).to_be_bytes());
+    let mut utf16: Vec<u8> = media_name.encode_utf16().take(31).flat_map(u16::to_be_bytes).collect();
+    utf16.resize(0x40, 0);
+    out.extend_from_slice(&utf16);
+    // The creation date, as text.
+    let mut date: Vec<u8> = "2026-12-14".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    date.resize(0x18, 0);
+    out.extend_from_slice(&date);
+    out.resize(0xa6, 0);
+    out.extend_from_slice(&tracks.to_be_bytes());
+    // Colour none; tracks are rekordbox's; settings present.
+    out.extend_from_slice(&[0x00, 0x00, 0x01, 0x01, 0x00, 0x00]);
+    out.extend_from_slice(&playlists.to_be_bytes());
+    // Total and free space, in bytes.
+    out.extend_from_slice(&64_000_000_000_u64.to_be_bytes());
+    out.extend_from_slice(&8_000_000_000_u64.to_be_bytes());
+    out.resize(MEDIA_RESPONSE_LEN, 0);
     out
 }
 

@@ -24,6 +24,9 @@
 //! and of anything above it (#40). Under an allowed folder a symlink is
 //! followed only where a track's path runs through it.
 
+use std::path::Path;
+
+use rbl_dbserver::session::{stem_alias, STEM_FOLDER};
 use rbl_index::Library;
 use rbl_nfs::{Exports, Vfs};
 
@@ -31,9 +34,28 @@ use rbl_nfs::{Exports, Vfs};
 /// whole: `/Volumes/<disk>/<folder>`, `/Users/<name>/<folder>`.
 const ROOT_DEPTH: usize = 3;
 
+/// The export a player's USB is mounted as, and so the stem player's.
+pub const STEM_EXPORT: &str = "/C/";
+/// The folder the Stems firmware mod reads, at the root of a USB.
+pub const STEM_MODS: &str = "CDJMODS";
+
 /// The exports for a library: the folders its tracks live in, allowed as
 /// wholes, and the few tracks too shallow for that by name.
 pub fn exports(library: &Library) -> Exports {
+    exports_with_stems(library, None)
+}
+
+/// The same, and with a stem bank the stem player's USB as well
+/// (`beacon::StemPlayer`): in `/C/`, every track of the library under the
+/// short name the stem player's database session gives it
+/// (`RBX/<id>.<ext>`, [`stem_alias`]), and the bank's `CDJMODS` folder, which
+/// is where the mod looks for a track's stems.
+///
+/// `bank` is the folder the stem maker keeps for the link (`RBX/` with a
+/// link per track that has stems, and `CDJMODS/`). Its links are served too,
+/// so a track that joined the library after the exports were built is
+/// reachable once it has stems.
+pub fn exports_with_stems(library: &Library, bank: Option<&Path>) -> Exports {
     let mut exports = Exports::new();
     let mut trees: Vec<Vfs> = Vec::new();
     for row in 0..library.len() {
@@ -63,10 +85,37 @@ pub fn exports(library: &Library) -> Exports {
             }
         }
     }
+    if let Some(bank) = bank {
+        let tree = trees.iter().position(|t| t.export_name() == STEM_EXPORT).unwrap_or_else(|| {
+            trees.push(Vfs::new(STEM_EXPORT));
+            trees.len() - 1
+        });
+        if let Some(tree) = trees.get_mut(tree) {
+            stem_usb(tree, library, bank);
+        }
+    }
     for tree in trees {
         exports.insert(tree);
     }
     exports
+}
+
+/// Puts the stem player's USB into `tree`.
+fn stem_usb(tree: &mut Vfs, library: &Library, bank: &Path) {
+    tree.allow_linked_folder(STEM_FOLDER, bank.join(STEM_FOLDER));
+    tree.allow_folder(STEM_MODS, bank.join(STEM_MODS));
+    // Asked for once, so the folder is the bank's own and the names added
+    // below join it: a name that is not among them is then the host's to
+    // answer.
+    let _ = tree.resolve(STEM_FOLDER);
+    for row in 0..library.len() {
+        let Some(id) = library.ids.get(row).and_then(|id| u32::try_from(*id).ok()) else { continue };
+        let path = library.folder_path.get(row);
+        if path.is_empty() {
+            continue;
+        }
+        tree.add_file_unsized(stem_alias(id, path).trim_start_matches('/'), path);
+    }
 }
 
 /// The folder a track's path is allowed under, as its place in the export

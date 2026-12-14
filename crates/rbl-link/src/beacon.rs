@@ -28,6 +28,7 @@ use rbl_prolink::{
     DeviceTable, DeviceType, KeepAlive, MediaQuery, MediaResponse, NumberProbe, NumberReply,
     Status, DEVICE_IDENTITY_QUERY_KIND, DEVICE_PROPERTY_QUERY_KIND, DEVICE_SETTINGS_REQUEST_KIND,
     LOAD_TRACK_ACK_KIND, PLAYER_STATUS_KIND, REKORDBOX_NAME, SLOT_REKORDBOX, SLOT_REKORDBOX_LEGACY,
+    SLOT_USB, STEM_PLAYER_NAME,
 };
 
 use crate::join::{self, Join};
@@ -52,6 +53,70 @@ const PLAYER_TIMEOUT: Duration = Duration::from_secs(6);
 /// The largest packet either port carries: a CDJ-3000's status is 300
 /// bytes, and the mixers' are longer still.
 const DATAGRAM: usize = 2048;
+
+/// A player's keep-alive interval, measured on a CDJ-2000NXS2.
+const STEM_KEEP_ALIVE_EVERY: Duration = Duration::from_millis(1500);
+/// How long after our own number is settled the stem player takes its: every
+/// device on the link has announced itself twice by then, so a number none of
+/// them holds is free.
+const STEM_AFTER: Duration = Duration::from_secs(3);
+/// The numbers the stem player may take, in the order it tries them: a
+/// CDJ-2000NXS2 knows players 1 to 4, and the decks count up from 1.
+const STEM_NUMBERS: [u8; 4] = [4, 3, 2, 1];
+/// What the stem player's USB is called on a deck's source list.
+const STEM_MEDIA_NAME: &str = "RBXPORT";
+
+/// The stem player: the library once more on the link, as a player with a
+/// USB, beside `rekordbox`.
+///
+/// A CDJ-2000NXS2 with the Stems firmware mod takes stems only for a track
+/// loaded off a player's USB or SD card: its stem task drops any other
+/// source before it looks for a file ([OBS static] the mod's slot check at
+/// `0x081f8ac8`, 2 or 3), and a track from rekordbox comes from slot 4. So
+/// the same computer also announces a player, at the same address, and a
+/// track sent to a deck with stems is named as coming off that player's USB.
+/// The deck then reads the track, and the mod its `CDJMODS` folder, from our
+/// file server's `/C/` export, which is what a player's USB is mounted as.
+///
+/// [OBS, 2026-12-14, CDJ-2000NXS2 1.87 and DJM-900NXS2] A second device at
+/// rekordbox's address is taken for what its keep-alive says: both count it
+/// as a peer, and the deck asks our portmap (rekordbox's 50111, chosen by
+/// address) and mounts `/C/` a second after it appears. When it leaves again
+/// the deck drops every mount it has from the address, rekordbox's too, and
+/// loads nothing from us until rekordbox itself has left and come back; so
+/// the stem player, once on, stays for as long as the link is up.
+#[derive(Debug, Default)]
+pub struct StemPlayer {
+    /// The app asked for it. Never taken back: see above.
+    wanted: AtomicBool,
+    /// Its player number; `0` until the announce loop has given it one.
+    number: Arc<AtomicU8>,
+}
+
+impl StemPlayer {
+    /// Asks for the stem player. It appears once the link is up and a player
+    /// number from 1 to 4 is free, and stays until the link goes down.
+    pub fn want(&self) {
+        self.wanted.store(true, Ordering::Relaxed);
+    }
+
+    pub fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    /// Its player number, while it is on the link.
+    pub fn number(&self) -> Option<u8> {
+        match self.number.load(Ordering::Relaxed) {
+            0 => None,
+            number => Some(number),
+        }
+    }
+
+    /// The cell its number lives in, for the database server.
+    pub fn number_cell(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.number)
+    }
+}
 
 /// Where the beacon runs and what it says about the library.
 #[derive(Debug, Clone)]
@@ -172,10 +237,35 @@ struct Shared {
     /// Shared with the database gate; rejection clears it before returning
     /// any outgoing announcement, not on the next announce-loop tick.
     assigned: Arc<AtomicU8>,
+    /// Our second identity on the link, when the app asked for it.
+    stem: Arc<StemPlayer>,
+    /// Another device announcing the stem player's number, already warned of.
+    stem_rival: Option<Ipv4Addr>,
 }
 
 impl Shared {
     fn rejected(&self) -> bool { self.join.as_ref().is_some_and(Join::rejected) }
+
+    /// The stem player's number, `0` while it is off the link.
+    fn stem_number(&self) -> u8 {
+        self.stem.number.load(Ordering::Relaxed)
+    }
+
+    /// A player number from 1 to 4 that no device heard on the link holds.
+    fn free_player_number(&self) -> Option<u8> {
+        STEM_NUMBERS.into_iter().find(|number| {
+            !self.players.contains_key(number) && !self.peers.peers().iter().any(|peer| peer.device_number == *number)
+        })
+    }
+
+    /// Where the stem player's status goes: every player, once per address.
+    fn stem_status_targets(&self) -> Vec<Ipv4Addr> {
+        let mut targets: Vec<Ipv4Addr> =
+            self.players.values().filter(|player| player.kind == DeviceType::Cdj).map(|player| player.address).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
 
     fn clear_members(&mut self) {
         self.peers = DeviceTable::new();
@@ -338,6 +428,7 @@ pub struct Beacon {
     /// Our device number once the join settles it, `0` before: what every
     /// packet we send carries, and what the database server answers with.
     number: Arc<AtomicU8>,
+    stem: Arc<StemPlayer>,
 }
 
 /// The join and the link as the app sees them.
@@ -404,6 +495,7 @@ impl Beacon {
         let stop = Arc::new(AtomicBool::new(false));
         let initial = Shared::default();
         let number = Arc::clone(&initial.assigned);
+        let stem = Arc::clone(&initial.stem);
         let shared = Arc::new(Mutex::new(initial));
         let mut threads = Vec::with_capacity(3);
         {
@@ -453,7 +545,13 @@ impl Beacon {
             commands,
             player_port,
             number,
+            stem,
         })
+    }
+
+    /// The stem player: asked for here, and its number read here.
+    pub fn stem_player(&self) -> Arc<StemPlayer> {
+        Arc::clone(&self.stem)
     }
 
     /// Our device number, once the join has settled one.
@@ -519,6 +617,29 @@ impl Beacon {
         let to = SocketAddr::V4(SocketAddrV4::new(address, self.player_port));
         let sent = self.commands.send_to(&packet, to)?;
         tracing::debug!(player_number, track_id, %address, sent, "load track sent");
+        tracing::trace!(%to, bytes = %hex(&packet, packet.len()), "load track packet");
+        Ok(())
+    }
+
+    /// Tells player `player_number` to load `track_id` off the stem
+    /// player's USB: the same track, by the route a deck takes stems on.
+    /// An error when the stem player is not on the link.
+    pub fn load_stem_track(&self, player_number: u8, track_id: u32) -> io::Result<()> {
+        let (Some(number), Some(stem)) = (self.number(), self.stem.number()) else {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "the stem player is not on the link"));
+        };
+        let address = player_address(&self.shared.lock().players, player_number);
+        let Some(address) = address else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("player {player_number} is not on the link"),
+            ));
+        };
+        let packet =
+            rbl_prolink::load_track_command_from(REKORDBOX_NAME, number, player_number, stem, SLOT_USB, track_id);
+        let to = SocketAddr::V4(SocketAddrV4::new(address, self.player_port));
+        let sent = self.commands.send_to(&packet, to)?;
+        tracing::debug!(player_number, track_id, stem_player = stem, %address, sent, "load track off the stem player's USB sent");
         tracing::trace!(%to, bytes = %hex(&packet, packet.len()), "load track packet");
         Ok(())
     }
@@ -675,6 +796,7 @@ fn announce_loop(
 
     let mut next_keep_alive: Option<Instant> = None;
     let mut next_monitor = Instant::now() + NETWORK_MONITOR_EVERY;
+    let mut stem = StemSchedule::default();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         // The join's packets when due, and the number the moment it settles.
@@ -688,11 +810,13 @@ fn announce_loop(
             if settled != number.load(Ordering::Relaxed) {
                 number.store(settled, Ordering::Relaxed);
                 next_keep_alive = (settled != 0).then_some(now);
+                stem.link_changed(settled != 0, now);
             }
             // Rejection already cleared the shared number synchronously.
             // Do not leave the old keep-alive schedule armed just because
             // the next tick observes two equal zero values.
             if settled == 0 { next_keep_alive = None; }
+            stem.tick(&mut shared, settled, now);
             if let Some(join::State::Failed(why)) = shared.join.as_ref().map(Join::state) {
                 if shared.down.is_none() {
                     shared.down = Some(why.clone());
@@ -712,7 +836,12 @@ fn announce_loop(
                 // captured 2026-09-12 against rekordbox 7.2.11, which sent 0x02
                 // at keep-alive offset 0x30 with a deck and one other client on
                 // the LAN (two peers), where rbxport had been sending 0x03.
-                let peers = u8::try_from(shared.lock().peers.len()).unwrap_or(u8::MAX);
+                // The stem player is one more of them, as it would be to
+                // rekordbox were it a player elsewhere on the network.
+                let peers = {
+                    let shared = shared.lock();
+                    u8::try_from(shared.peers.len() + usize::from(shared.stem_number() != 0)).unwrap_or(u8::MAX)
+                };
                 let ours = number.load(Ordering::Relaxed);
                 let packet =
                     KeepAlive::rekordbox_as(ours, config.mac, config.address, peers).encode();
@@ -720,6 +849,13 @@ fn announce_loop(
                     Ok(_) => tracing::trace!(number = ours, peers, %broadcast, "keep-alive sent"),
                     Err(error) => tracing::warn!(%error, "keep-alive not sent"),
                 }
+            }
+        }
+        let stem_keep_alive = stem.keep_alive(&shared.lock(), config, now);
+        if let Some(packet) = stem_keep_alive {
+            match socket.send_to(&packet, broadcast) {
+                Ok(_) => tracing::trace!(%broadcast, "stem player keep-alive sent"),
+                Err(error) => tracing::warn!(%error, "stem player keep-alive not sent"),
             }
         }
         match socket.recv_from(&mut buffer) {
@@ -754,11 +890,73 @@ fn announce_loop(
                     }
                     number.store(0, Ordering::Relaxed);
                     next_keep_alive = None;
+                    stem.leave(&mut shared);
                 }
             }
         }
     }
     tracing::debug!("announce loop stopped");
+}
+
+/// The announce loop's part of the stem player: when it takes its number,
+/// and its keep-alives.
+#[derive(Debug, Default)]
+struct StemSchedule {
+    /// From when a number may be taken: [`STEM_AFTER`] after ours settled.
+    from: Option<Instant>,
+    next_keep_alive: Option<Instant>,
+    /// That no number is free has been said.
+    no_number_said: bool,
+}
+
+impl StemSchedule {
+    /// Our own number was settled, or lost.
+    fn link_changed(&mut self, up: bool, now: Instant) {
+        self.from = up.then_some(now + STEM_AFTER);
+    }
+
+    /// One turn of the announce loop, `settled` being our own number or `0`.
+    /// The stem player is on the link only while we are, and takes its
+    /// number once: see [`StemPlayer`] for why it never changes it.
+    fn tick(&mut self, shared: &mut Shared, settled: u8, now: Instant) {
+        if settled == 0 {
+            self.leave(shared);
+            return;
+        }
+        if !shared.stem.wanted() || shared.stem_number() != 0 || !self.from.is_some_and(|from| now >= from) {
+            return;
+        }
+        if let Some(free) = shared.free_player_number() {
+            shared.stem.number.store(free, Ordering::Relaxed);
+            self.next_keep_alive = Some(now);
+            tracing::info!(number = free, name = STEM_PLAYER_NAME, "the stem player joined the link: a player with a USB, at our address");
+        } else if !self.no_number_said {
+            self.no_number_said = true;
+            tracing::warn!("players 1 to 4 are all on the link: no number for the stem player, so no stems over LINK");
+        }
+    }
+
+    /// The stem player goes with us.
+    fn leave(&mut self, shared: &mut Shared) {
+        if shared.stem_number() != 0 {
+            tracing::info!("the stem player left the link with us");
+        }
+        shared.stem.number.store(0, Ordering::Relaxed);
+        shared.stem_rival = None;
+        self.from = None;
+        self.next_keep_alive = None;
+    }
+
+    /// The stem player's keep-alive, when one is due.
+    fn keep_alive(&mut self, shared: &Shared, config: &BeaconConfig, now: Instant) -> Option<Vec<u8>> {
+        let due = self.next_keep_alive.filter(|due| now >= *due)?;
+        self.next_keep_alive = Some((due + STEM_KEEP_ALIVE_EVERY).max(now));
+        let stem = shared.stem_number();
+        // A player counts itself: [OBS] a CDJ-2000NXS2 beside rekordbox and
+        // a mixer says three, and four with the stem player there.
+        let peers = u8::try_from(shared.peers.len() + 2).unwrap_or(u8::MAX);
+        (stem != 0).then(|| rbl_prolink::player_keep_alive(STEM_PLAYER_NAME, stem, config.mac, config.address, peers))
+    }
 }
 
 /// Sends what the join asks for: to the broadcast, or to the one device
@@ -918,6 +1116,17 @@ fn hear_announce(
         }
         let mut shared = shared.lock();
         let now = now_ms(started);
+        if keep_alive.device_number == shared.stem_number() && shared.stem_rival != Some(keep_alive.ip) {
+            // Not given up: leaving would cost every deck its mounts of us
+            // (`StemPlayer`). Turning LINK off and on picks a free number.
+            shared.stem_rival = Some(keep_alive.ip);
+            tracing::warn!(
+                number = keep_alive.device_number,
+                name = %keep_alive.name,
+                ip = %keep_alive.ip,
+                "another device announces the stem player's number; turn LINK off and on to give the stem player another"
+            );
+        }
         if let Some(join) = shared.join.as_mut() {
             join.hear_keep_alive(&keep_alive, Instant::now());
         }
@@ -999,6 +1208,7 @@ fn status_loop(
     let mut buffer = [0_u8; DATAGRAM];
     let mut next_send = Instant::now();
     let mut beat: u8 = 1;
+    let mut stem_packets: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         // Nothing said and nothing answered until the join has a number:
         // rekordbox's status starts on LINKUP, and its receive path is gated
@@ -1018,6 +1228,20 @@ fn status_loop(
                     tracing::trace!(len = packet.len(), bytes = %hex(&packet, TRACE_BYTES), "status sent");
                 }
                 Err(error) => tracing::warn!(%error, "status not sent"),
+            }
+            // The stem player's status, at a player's rate and to each
+            // player by itself, as a player sends it: an idle deck with a
+            // USB in. It is what has a deck mount that USB.
+            let (stem, players) = {
+                let shared = shared.lock();
+                (shared.stem_number(), shared.stem_status_targets())
+            };
+            if stem != 0 {
+                stem_packets = stem_packets.wrapping_add(1);
+                let packet = rbl_prolink::player_status(STEM_PLAYER_NAME, stem, stem_packets);
+                for player in players {
+                    send(out, &packet, player, config.player_port, "stem player status");
+                }
             }
         }
         let pending: Vec<Ipv4Addr> = {
@@ -1074,7 +1298,10 @@ fn status_loop(
                     "identity",
                 );
             }
-            0x05 => answer_media_query(socket, packet, config, facts.as_ref(), ours),
+            0x05 => {
+                let stem = shared.lock().stem_number();
+                answer_media_query(socket, packet, config, facts.as_ref(), ours, stem);
+            }
             DEVICE_PROPERTY_QUERY_KIND => {
                 answer_device_property_query(socket, packet, from, config, ours);
             }
@@ -1201,9 +1428,11 @@ fn hear_player_status(
     // `Rb` for a rekordbox source in the community analysis, but
     // the player's media query about us asks for slot 3 (USB), so
     // the slot is not relied on.
-    let from_us = state.track_device_id == ours
-        && matches!(state.track_slot, MediaSlot::Rb | MediaSlot::Usb)
-        && state.track_id != 0;
+    // A track off the stem player's USB is ours as well.
+    let stem = shared.stem_number();
+    let from_us = state.track_id != 0
+        && ((state.track_device_id == ours && matches!(state.track_slot, MediaSlot::Rb | MediaSlot::Usb))
+            || (stem != 0 && state.track_device_id == stem && matches!(state.track_slot, MediaSlot::Usb)));
     let playing = matches!(state.play_state, PlayState::Playing | PlayState::Looping);
     // The status packet does not name the device kind; the
     // keep-alive does. Read it from the peer table by number so a
@@ -1351,6 +1580,7 @@ fn answer_media_query(
     config: &BeaconConfig,
     facts: &dyn LibraryFacts,
     ours: u8,
+    stem: u8,
 ) {
     let query = match MediaQuery::decode(packet) {
         Ok(query) => query,
@@ -1359,6 +1589,16 @@ fn answer_media_query(
             return;
         }
     };
+    if stem != 0 && query.device_number == stem && query.slot == SLOT_USB {
+        // The stem player's USB holds the library: [OBS, 2026-12-14] a
+        // CDJ-2000NXS2 told to load off it asks this first, and opens its
+        // database session only once it is answered.
+        let (tracks, playlists) = (facts.track_count(), facts.playlist_count());
+        tracing::debug!(from = %query.from, stem_player = stem, tracks, playlists, "media query about the stem player's USB; answering");
+        let response = rbl_prolink::player_media_response(STEM_PLAYER_NAME, stem, SLOT_USB, STEM_MEDIA_NAME, tracks, playlists);
+        send(socket, &response, query.from, config.player_port, "stem player media response");
+        return;
+    }
     if query.device_number != ours || ![SLOT_REKORDBOX, SLOT_REKORDBOX_LEGACY].contains(&query.slot)
     {
         tracing::trace!(
@@ -1731,6 +1971,7 @@ mod all_in_one_tests {
             commands,
             player_port: receiver.local_addr().unwrap().port(),
             number: Arc::new(AtomicU8::new(17)),
+            stem: Arc::clone(&shared.lock().stem),
         };
         let changed = keep_alive(1, Ipv4Addr::LOCALHOST).encode();
         assert!(hear_announce(&changed, SocketAddr::from((Ipv4Addr::LOCALHOST, 50000)),
@@ -2469,6 +2710,213 @@ mod all_in_one_tests {
         let (length, from) = receiver.recv_from(&mut buffer).unwrap();
         assert_eq!(buffer[..length], disconnect_bytes(18, cfg.address));
         assert_eq!(from, sender.local_addr().unwrap());
+    }
+
+    // --- the stem player ----------------------------------------------------
+
+    /// A link with these players on it, us among them as 17, and the stem
+    /// player asked for.
+    fn link_with(players: &[u8], now: Instant) -> Shared {
+        let shared = members(players, now);
+        shared.assigned.store(17, Ordering::Relaxed);
+        shared.stem.want();
+        shared
+    }
+
+    fn media_query(from: Ipv4Addr, device: u8, slot: u8) -> Vec<u8> {
+        let mut packet = rbl_prolink::MAGIC.to_vec();
+        packet.push(0x05);
+        let mut name = b"CDJ-2000NXS2".to_vec();
+        name.resize(rbl_prolink::NAME_LEN, 0);
+        packet.extend_from_slice(&name);
+        packet.extend_from_slice(&[0x01, 0x00, 0x03, 0x00, 0x0c]);
+        packet.extend_from_slice(&from.octets());
+        packet.extend_from_slice(&[0, 0, 0, device, 0, 0, 0, slot]);
+        packet
+    }
+
+    struct Counts;
+    impl LibraryFacts for Counts {
+        fn track_count(&self) -> u16 {
+            16_450
+        }
+        fn playlist_count(&self) -> u16 {
+            188
+        }
+    }
+
+    #[test]
+    fn the_stem_player_takes_the_highest_free_player_number_a_while_after_ours_is_settled() {
+        let now = Instant::now();
+        let mut shared = link_with(&[3], now);
+        let mut stem = StemSchedule::default();
+        stem.link_changed(true, now);
+        stem.tick(&mut shared, 17, now + STEM_AFTER - Duration::from_millis(1));
+        assert_eq!(shared.stem_number(), 0, "not before every device has been heard");
+        assert!(stem.keep_alive(&shared, &config(), now).is_none());
+
+        let joined = now + STEM_AFTER;
+        stem.tick(&mut shared, 17, joined);
+        assert_eq!(shared.stem.number(), Some(4));
+        // Announced at once, as a CDJ-2000NXS2 at our own address that
+        // counts rekordbox, the deck and itself; then every 1.5 s.
+        let packet = stem.keep_alive(&shared, &config(), joined).unwrap();
+        let heard = KeepAlive::decode(&packet).unwrap();
+        assert_eq!((heard.name.as_str(), heard.device_number, heard.device_type), (STEM_PLAYER_NAME, 4, DeviceType::Cdj));
+        assert_eq!((heard.ip, heard.mac, heard.peers), (config().address, config().mac, 3));
+        assert!(stem.keep_alive(&shared, &config(), joined + Duration::from_millis(1400)).is_none());
+        assert!(stem.keep_alive(&shared, &config(), joined + STEM_KEEP_ALIVE_EVERY).is_some());
+        // Its number is its own from then on, whatever comes and goes.
+        shared.players.remove(&3);
+        stem.tick(&mut shared, 17, joined + Duration::from_secs(60));
+        assert_eq!(shared.stem.number(), Some(4));
+    }
+
+    #[test]
+    fn the_stem_player_takes_a_number_no_device_holds_or_none() {
+        let now = Instant::now();
+        for (players, expected) in [(&[4][..], Some(3)), (&[4, 3], Some(2)), (&[1, 2, 4], Some(3)), (&[1, 2, 3, 4], None)] {
+            let mut shared = link_with(players, now);
+            let mut stem = StemSchedule::default();
+            stem.link_changed(true, now);
+            stem.tick(&mut shared, 17, now + STEM_AFTER);
+            assert_eq!(shared.stem.number(), expected, "with players {players:?}");
+            assert_eq!(stem.keep_alive(&shared, &config(), now + STEM_AFTER).is_some(), expected.is_some());
+        }
+    }
+
+    #[test]
+    fn the_stem_player_is_there_only_when_asked_for_and_only_while_we_are() {
+        let now = Instant::now();
+        let mut shared = members(&[1], now);
+        let mut stem = StemSchedule::default();
+        stem.link_changed(true, now);
+        stem.tick(&mut shared, 17, now + STEM_AFTER);
+        assert_eq!(shared.stem.number(), None, "nobody asked for it");
+        // Asked for later, it joins on the next turn.
+        shared.stem.want();
+        stem.tick(&mut shared, 17, now + Duration::from_secs(30));
+        assert_eq!(shared.stem.number(), Some(4));
+        // We lose our number: it goes with us, and comes back after us.
+        stem.tick(&mut shared, 0, now + Duration::from_secs(31));
+        assert_eq!(shared.stem.number(), None);
+        assert!(stem.keep_alive(&shared, &config(), now + Duration::from_secs(40)).is_none());
+        stem.link_changed(true, now + Duration::from_secs(50));
+        stem.tick(&mut shared, 17, now + Duration::from_secs(50));
+        assert_eq!(shared.stem.number(), None);
+        stem.tick(&mut shared, 17, now + Duration::from_secs(50) + STEM_AFTER);
+        assert_eq!(shared.stem.number(), Some(4));
+    }
+
+    #[test]
+    fn our_own_keep_alive_counts_the_stem_player_and_its_echo_is_not_a_device() {
+        let now = Instant::now();
+        let shared = Mutex::new(link_with(&[3], now));
+        shared.lock().stem.number.store(4, Ordering::Relaxed);
+        let cfg = config();
+        let echo = rbl_prolink::player_keep_alive(STEM_PLAYER_NAME, 4, cfg.mac, cfg.address, 3);
+        assert!(hear_announce(&echo, SocketAddr::from((cfg.address, 50000)), &cfg, &shared, now).is_none());
+        let shared = shared.lock();
+        assert!(!shared.players.contains_key(&4), "the stem player is not a deck to load onto");
+        assert!(!shared.peers.peers().iter().any(|peer| peer.device_number == 4));
+        assert!(shared.stem_rival.is_none());
+    }
+
+    #[test]
+    fn the_stem_players_status_goes_to_each_player_once_and_to_no_mixer() {
+        let now = Instant::now();
+        let mut shared = link_with(&[1, 2], now);
+        let deck = Ipv4Addr::new(169, 254, 20, 3);
+        shared.players.insert(3, player(3, deck, DeviceType::Cdj));
+        shared.players.insert(33, player(33, Ipv4Addr::new(169, 254, 20, 33), DeviceType::Mixer));
+        assert_eq!(shared.stem_status_targets(), [Ipv4Addr::new(169, 254, 20, 2), deck]);
+    }
+
+    #[test]
+    fn a_media_query_about_the_stem_players_usb_is_answered_as_that_player() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut cfg = config();
+        cfg.player_port = receiver.local_addr().unwrap().port();
+        let mut buffer = [0; 512];
+
+        answer_media_query(&socket, &media_query(Ipv4Addr::LOCALHOST, 4, SLOT_USB), &cfg, &Counts, 17, 4);
+        let (length, _) = receiver.recv_from(&mut buffer).unwrap();
+        assert_eq!(buffer[..length], rbl_prolink::player_media_response(STEM_PLAYER_NAME, 4, SLOT_USB, STEM_MEDIA_NAME, 16_450, 188));
+
+        // rekordbox's own slot is answered as rekordbox, as before.
+        answer_media_query(&socket, &media_query(Ipv4Addr::LOCALHOST, 17, SLOT_REKORDBOX), &cfg, &Counts, 17, 4);
+        let (length, _) = receiver.recv_from(&mut buffer).unwrap();
+        assert_eq!(rbl_prolink::status_device_name(&buffer[..length]).unwrap(), REKORDBOX_NAME);
+
+        // Not the stem player's SD card, not another player's USB, and not
+        // number 4's while there is no stem player.
+        answer_media_query(&socket, &media_query(Ipv4Addr::LOCALHOST, 4, 2), &cfg, &Counts, 17, 4);
+        answer_media_query(&socket, &media_query(Ipv4Addr::LOCALHOST, 3, SLOT_USB), &cfg, &Counts, 17, 4);
+        answer_media_query(&socket, &media_query(Ipv4Addr::LOCALHOST, 4, SLOT_USB), &cfg, &Counts, 17, 0);
+        assert!(matches!(receiver.recv_from(&mut buffer), Err(ref error) if is_timeout(error)));
+    }
+
+    #[test]
+    fn a_track_off_the_stem_players_usb_is_sent_and_then_known_as_ours() {
+        let now = Instant::now();
+        let shared = Arc::new(Mutex::new(link_with(&[1], now)));
+        shared.lock().players.get_mut(&1).unwrap().address = Ipv4Addr::LOCALHOST;
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let commands = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let beacon = Beacon {
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            shared: Arc::clone(&shared),
+            announce_port: 0,
+            status_port: commands.local_addr().unwrap().port(),
+            commands,
+            player_port: receiver.local_addr().unwrap().port(),
+            number: Arc::new(AtomicU8::new(17)),
+            stem: Arc::clone(&shared.lock().stem),
+        };
+        assert_eq!(beacon.load_stem_track(1, 261_889_119).unwrap_err().kind(), io::ErrorKind::NotConnected, "no stem player yet");
+        shared.lock().stem.number.store(4, Ordering::Relaxed);
+        beacon.load_stem_track(1, 261_889_119).unwrap();
+        let mut buffer = [0; 200];
+        let (length, _) = receiver.recv_from(&mut buffer).unwrap();
+        assert_eq!(
+            buffer[..length],
+            rbl_prolink::load_track_command_from(REKORDBOX_NAME, 17, 1, 4, SLOT_USB, 261_889_119)
+        );
+
+        // The deck then reports the track as loaded from player 4's USB.
+        struct Loaded(Mutex<Vec<u32>>);
+        impl LibraryFacts for Loaded {
+            fn track_count(&self) -> u16 {
+                0
+            }
+            fn playlist_count(&self) -> u16 {
+                0
+            }
+            fn track_loaded(&self, track: u32) {
+                self.0.lock().push(track);
+            }
+        }
+        let loaded = Arc::new(Loaded(Mutex::new(Vec::new())));
+        let facts: Arc<dyn LibraryFacts> = loaded.clone();
+        let mut status = include_bytes!("../tests/fixtures/cdj-status-playing-ours.bin").to_vec();
+        status[0x21] = 1;
+        status[0x24] = 1;
+        status[0x28] = 4;
+        status[0x29] = SLOT_USB;
+        status[0x2c..0x30].copy_from_slice(&261_889_119_u32.to_be_bytes());
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50002);
+        hear_player_status(&status, from, &socket, &config(), &shared, &facts, 17);
+        assert_eq!(shared.lock().players[&1].loaded, Some(261_889_119));
+        assert_eq!(*loaded.0.lock(), [261_889_119]);
+        // The same report without a stem player names someone else's USB.
+        shared.lock().stem.number.store(0, Ordering::Relaxed);
+        hear_player_status(&status, from, &socket, &config(), &shared, &facts, 17);
+        assert_eq!(shared.lock().players[&1].loaded, None);
     }
 
     #[test]

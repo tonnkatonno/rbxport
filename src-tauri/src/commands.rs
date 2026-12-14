@@ -1198,6 +1198,7 @@ pub async fn start_link_export<R: tauri::Runtime>(
             // outside the lock, which unbinds it.
             drop(state.set_link(Some(session)));
             let _ = tauri::Emitter::emit(&app, "link:status", status.clone());
+            crate::stems::link_started(&state);
             Ok(status)
         }
         Err(problem) => {

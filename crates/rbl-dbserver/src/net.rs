@@ -47,6 +47,13 @@ pub trait Handler: Send + Sync {
         self.serving().then(|| self.open())
     }
 
+    /// Opens a ready session for a connection from `peer`. A handler that
+    /// answers as more than one device picks which one here: a setup request
+    /// names the player that asks, not the device it means to reach.
+    fn open_for(&self, _peer: IpAddr) -> Option<Box<dyn Session>> {
+        self.open_ready()
+    }
+
     /// Whether the server is up for players: rekordbox starts its database
     /// server after its link is up and its exports are in, so before that
     /// a port query gets no answer. Serving from the start by default.
@@ -61,6 +68,10 @@ pub trait Handler: Send + Sync {
 pub trait Session: Send {
     /// Returns the messages to send back, which may be none.
     fn handle(&mut self, message: &Message) -> Vec<Message>;
+
+    /// The peer ended the connection. A session that wants to know how long
+    /// it was kept learns it here; nothing can be sent any more.
+    fn closed(&mut self) {}
 }
 
 /// Serves one already-accepted session until the peer closes it or `stop` is set.
@@ -81,7 +92,11 @@ pub fn serve_session(
         .map_or_else(|_| "?".to_owned(), |a| a.to_string());
     tracing::debug!(%peer, "player connected to the database server");
 
-    let Some(mut session) = handler.open_ready() else {
+    let opened = match stream.peer_addr() {
+        Ok(address) => handler.open_for(address.ip()),
+        Err(_) => handler.open_ready(),
+    };
+    let Some(mut session) = opened else {
         // RBX safety policy: close unanswered before any greeting/setup when
         // no negotiated identity exists. Vendor refusal timing is unproved.
         return Ok(());
@@ -96,6 +111,7 @@ pub fn serve_session(
         match stream.read(&mut chunk) {
             Ok(0) => {
                 tracing::debug!(%peer, "player closed its database session");
+                session.closed();
                 return Ok(());
             }
             Ok(len) => {
@@ -106,6 +122,9 @@ pub fn serve_session(
             Err(error) => {
                 // A keepalive that went unanswered ends here too, as a
                 // timed-out or reset connection.
+                if is_disconnect(&error) {
+                    session.closed();
+                }
                 return Err(error);
             }
         }

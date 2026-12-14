@@ -711,6 +711,13 @@ impl AppState {
         self.inner.read().link.as_ref().map(|session| session.status(library.as_deref()))
     }
 
+    /// Tells the running LINK session that the stem bank changed.
+    pub fn link_stems_changed(&self) {
+        if let Some(session) = self.inner.read().link.as_ref() {
+            session.stems_changed();
+        }
+    }
+
     /// Tells a CDJ on the link to load a track from our library.
     pub fn link_load_track(&self, player_number: u8, track_id: u32) -> Result<(), String> {
         match self.inner.read().link.as_ref() {

@@ -102,6 +102,9 @@ struct Root {
     parts: Vec<String>,
     /// Where it is on the host.
     host: PathBuf,
+    /// Whether a symlink to a file, directly in the folder, is followed
+    /// ([`Vfs::allow_linked_folder`]).
+    links: bool,
 }
 
 /// What `stat` says about a file, as the `fattr` reports it: rekordbox's
@@ -383,7 +386,24 @@ impl Vfs {
         if parts.is_empty() || self.roots.iter().any(|root| root.parts == parts) {
             return;
         }
-        self.roots.push(Root { parts, host: host.into() });
+        self.roots.push(Root { parts, host: host.into(), links: false });
+    }
+
+    /// Allows a folder as [`Vfs::allow_folder`] does, and follows the
+    /// symlinks to files that sit directly in it, whatever they lead to.
+    ///
+    /// For a folder this application fills itself with links to library
+    /// tracks, where naming each one up front ([`Vfs::allow_track`]) would
+    /// leave out the ones made after the export was built. A link deeper in
+    /// the folder, or one to a directory, is still nothing.
+    pub fn allow_linked_folder(&mut self, path: &str, host: impl Into<PathBuf>) {
+        let before = self.roots.len();
+        self.allow_folder(path, host);
+        if self.roots.len() > before {
+            if let Some(root) = self.roots.last_mut() {
+                root.links = true;
+            }
+        }
     }
 
     /// Names a library track's host path, as the library stores it, so a
@@ -425,8 +445,9 @@ impl Vfs {
         let meta = std::fs::symlink_metadata(&path).ok()?;
         if meta.file_type().is_symlink() {
             let (is_track, is_folder_above) = self.track_path_role(&path);
+            let linked = self.roots.iter().any(|root| root.links && root.host == dir);
             return match entry_kind(&std::fs::metadata(&path).ok()?)? {
-                HostEntry::File if is_track => Some(HostEntry::File),
+                HostEntry::File if is_track || linked => Some(HostEntry::File),
                 HostEntry::Directory if is_folder_above => Some(HostEntry::Directory),
                 _ => None,
             };

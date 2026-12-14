@@ -11,6 +11,12 @@
 //! One track's stems take some 200 MB on a stick, so only the tracks someone
 //! asked for get them: Generate Stems marks them ([`Marks`]), and every
 //! export to a stick that holds a marked track writes its stems too.
+//!
+//! Over LINK there is no stick, so the marked tracks' stems are also kept in
+//! a folder on this computer, the stem bank ([`link_bank`]), which LINK
+//! serves as a player's USB (`rbl_link::StemPlayer`). It is brought in line
+//! with the marks when LINK is turned on and after Generate Stems and Remove
+//! Stems ([`write_link_bank`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -32,6 +38,15 @@ use crate::state::AppState;
 
 /// Names the stem maker to run instead of the installed one.
 const TOOL_ENV: &str = "RBXPORT_STEM_TOOL";
+/// `0` turns stems over LINK off: no stem bank is kept or served.
+const LINK_ENV: &str = "RBXPORT_LINK_STEMS";
+/// Names the stem bank's folder, in place of the one beside the backups.
+const LINK_DIR_ENV: &str = "RBXPORT_LINK_STEMS_DIR";
+/// How much of its disk the stem bank leaves free: it is on the computer's
+/// own disk, not on a stick that is there to be filled.
+const LINK_KEEP_FREE: u64 = 10_000_000_000;
+/// What the stem bank is called where a stick's name goes.
+const LINK_NAME: &str = "LINK";
 /// How often a run looks whether it was asked to stop.
 const CHECK_EVERY: Duration = Duration::from_millis(200);
 /// How long the stem maker may take to stop by itself: it first finishes
@@ -191,6 +206,7 @@ fn ask(
             ErrorKind::Internal,
             match event.reason.as_str() {
                 "index" => "The stems on this USB are another program's or damaged, and were left as they are.",
+                "link" => "The folder of the stems for LINK holds a file that is not the stem maker's, and was left as it is.",
                 "store" => "The stem store on this computer cannot be used.",
                 "model" => "The separation model could not be loaded.",
                 _ => "The stem maker could not do this.",
@@ -365,22 +381,186 @@ pub(crate) fn after_export<R: tauri::Runtime>(
     }))
 }
 
+// --- stems over LINK --------------------------------------------------------
+
+/// The stem bank: the folder that holds for LINK what `CDJMODS/` holds on a
+/// stick, the stems of the marked tracks by the ids a player knows them by
+/// over LINK. Beside the backups where the application's folder has the
+/// usual shape, in the state folder otherwise. `None` when stems over LINK
+/// are turned off (`RBXPORT_LINK_STEMS=0`).
+pub(crate) fn link_bank(state: &AppState) -> Option<PathBuf> {
+    if std::env::var(LINK_ENV).is_ok_and(|value| matches!(value.trim(), "0" | "off" | "false" | "no")) {
+        return None;
+    }
+    if let Some(chosen) = std::env::var_os(LINK_DIR_ENV).filter(|path| !path.is_empty()) {
+        return Some(PathBuf::from(chosen));
+    }
+    let state_dir = state.backup_dir();
+    let beside = state_dir
+        .parent()
+        .filter(|parent| state_dir.file_name().is_some_and(|name| name == "backups") && parent.file_name().is_some_and(|name| name == "rbxport"));
+    Some(beside.unwrap_or(state_dir).join("link-stems"))
+}
+
+/// Brings the stem bank in line with the marked tracks of the open library:
+/// takes out the stems of tracks no longer marked and writes the missing
+/// ones. The report counts the tracks of `counted`, or all of them when it
+/// is `None`; `progress` hears how many of those are done and the title of
+/// the one it is on. `None` when there is no stem bank, or nothing to keep
+/// in one that was never made.
+fn write_link_bank(
+    state: &AppState,
+    program: &Path,
+    counted: Option<&BTreeSet<u64>>,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize, &str),
+) -> AppResult<Option<StemsReportDto>> {
+    let Some(bank) = link_bank(state) else { return Ok(None) };
+    let library = library_id(state)?;
+    let index = state.library()?;
+    let marked = read_marks(state).remove(&library).unwrap_or_default();
+    let names: Vec<String> = marked.iter().map(u64::to_string).collect();
+    let extras = state
+        .read_db(|db| rbl_db::export_info::track_extras(db.connection(), &names))
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let is_counted = |id: u64| counted.is_none_or(|ids| ids.contains(&id));
+    let mut report = StemsReportDto::default();
+    let (mut ids, mut titles, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
+    for (&id, name) in marked.iter().zip(&names) {
+        // A player names a track over LINK by a 32-bit number.
+        let (Ok(number), Some(row)) = (u32::try_from(id), index.row_of_id(id)) else { continue };
+        let row = row as usize;
+        let title = index.title.get(row).to_owned();
+        let alternates = extras.get(name).map_or(&[][..], |extra| &extra.alternate_paths);
+        let source = source_audio(index.folder_path.get(row), alternates);
+        if !source.is_absolute() || !source.is_file() {
+            // Left out of the request, which the stem maker refuses whole
+            // for a path it cannot follow; its stems leave the bank.
+            if is_counted(id) {
+                report.problems.push(StemProblemDto { title, reason: "missing".to_owned(), detail: source.display().to_string() });
+            }
+            continue;
+        }
+        tracks.push(json!({
+            "id": number,
+            "source": source,
+            "title": title,
+            "duration": index.length_sec.get(row).copied().unwrap_or(0),
+        }));
+        ids.push(id);
+        titles.push(title);
+    }
+    if tracks.is_empty() && !has_stems(&bank) {
+        return Ok((!report.problems.is_empty()).then_some(report));
+    }
+    let request = json!({ "link": bank, "tracks": tracks, "keep_free": LINK_KEEP_FREE });
+    let mut done = 0;
+    let ended = ask(program, &request, cancelled, &mut |item, event| {
+        let Some(&id) = ids.get(item).filter(|id| is_counted(**id)) else { return };
+        let title = titles.get(item).map_or("", String::as_str);
+        match event.state.as_str() {
+            "start" => {
+                progress(done, title);
+                return;
+            }
+            "ready" => report.ready += 1,
+            "done" => {
+                report.ready += 1;
+                report.made += 1;
+                tracing::info!(track = id, title, "stems written to the stem bank for LINK");
+            }
+            _ => report.problems.push(StemProblemDto {
+                title: title.to_owned(),
+                reason: event.reason.clone(),
+                detail: event.detail.clone(),
+            }),
+        }
+        done += 1;
+    });
+    match ended {
+        Ok(Some(end)) => report.removed = end.removed,
+        Ok(None) => report.stopped = true,
+        Err(error) => {
+            tracing::warn!(%error, detail = error.detail.as_deref().unwrap_or(""), "stems for LINK");
+            report.error = Some(error.full_message());
+        }
+    }
+    progress(done, "");
+    // The stem player joins the link once the bank holds a track's stems.
+    state.link_stems_changed();
+    Ok(Some(report))
+}
+
+/// LINK was turned on: the stem bank is brought in line with the marks,
+/// behind everything else, so a track marked before this computer kept a
+/// stem bank has its stems over LINK without being generated again. A run
+/// someone starts meanwhile takes over ([`Running::begin`]), and ends with
+/// the same work.
+pub(crate) fn link_started(state: &Arc<AppState>) {
+    if link_bank(state).is_none() {
+        return;
+    }
+    let Ok(program) = tool() else { return };
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let Some(running) = Running::begin_unasked() else { return };
+        match write_link_bank(&state, &program, None, &|| running.cancelled(), &mut |_, _| {}) {
+            Ok(Some(report)) => tracing::info!(
+                ready = report.ready,
+                made = report.made,
+                removed = report.removed,
+                problems = report.problems.len(),
+                stopped = report.stopped,
+                error = report.error.as_deref().unwrap_or(""),
+                "the stem bank for LINK was brought in line with the marked tracks"
+            ),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "the stem bank for LINK could not be looked at"),
+        }
+    });
+}
+
 // --- the commands ---------------------------------------------------------
 
-/// The run Stop ends; there is one at a time.
-static RUNNING: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// The run Stop ends, and whether nobody asked for it (the one LINK starts,
+/// [`link_started`]); there is one at a time.
+static RUNNING: Mutex<Option<(Arc<AtomicBool>, bool)>> = Mutex::new(None);
+/// How long a run someone asked for waits for an unasked one to stop.
+const TAKE_OVER_WITHIN: Duration = Duration::from_secs(40);
 
 struct Running(Arc<AtomicBool>);
 
 impl Running {
+    /// Begins a run someone asked for. An unasked one is stopped first and
+    /// waited for: what it was doing, this run does at its end.
     fn begin() -> AppResult<Self> {
+        let asked = Instant::now();
+        loop {
+            {
+                let mut running = RUNNING.lock();
+                match running.as_ref() {
+                    None => {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        *running = Some((Arc::clone(&cancel), false));
+                        return Ok(Self(cancel));
+                    }
+                    Some((cancel, true)) if asked.elapsed() < TAKE_OVER_WITHIN => cancel.store(true, Ordering::Relaxed),
+                    Some(_) => return Err(AppError::new(ErrorKind::ReadOnly, "Stems are already being generated.")),
+                }
+            }
+            std::thread::sleep(CHECK_EVERY);
+        }
+    }
+
+    /// Begins a run nobody asked for, unless one is going.
+    fn begin_unasked() -> Option<Self> {
         let mut running = RUNNING.lock();
         if running.is_some() {
-            return Err(AppError::new(ErrorKind::ReadOnly, "Stems are already being generated."));
+            return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        *running = Some(Arc::clone(&cancel));
-        Ok(Self(cancel))
+        *running = Some((Arc::clone(&cancel), true));
+        Some(Self(cancel))
     }
 
     fn cancelled(&self) -> bool {
@@ -397,7 +577,7 @@ impl Drop for Running {
 /// Stops Generate Stems: the tracks already done keep their stems.
 #[tauri::command]
 pub fn cancel_stems() {
-    if let Some(cancel) = RUNNING.lock().as_ref() {
+    if let Some((cancel, _)) = RUNNING.lock().as_ref() {
         cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -444,7 +624,10 @@ fn generate<R: tauri::Runtime>(
         files.push(source_audio(index.folder_path.get(row as usize), alternates));
     }
     let chosen: BTreeSet<u64> = ids.iter().copied().collect();
-    let to_write: usize = sticks().iter().map(|(_, stick)| on_stick(state, stick, library, &chosen).len()).sum();
+    // The stem bank for LINK is written like one more stick, after the others.
+    let for_link = if link_bank(state).is_some() { ids.len() } else { 0 };
+    let to_write: usize =
+        sticks().iter().map(|(_, stick)| on_stick(state, stick, library, &chosen).len()).sum::<usize>() + for_link;
     let progress = |done: usize, total: usize| {
         let _ = tauri::Emitter::emit(app, "stems:progress", StemsProgressDto { done, total });
     };
@@ -481,6 +664,16 @@ fn generate<R: tauri::Runtime>(
         });
         written += make.len();
         run.sticks.push(StickStemsDto { name, report: report.unwrap_or_else(|error| refused(&error)) });
+    }
+    if !finished.is_empty() && !cancelled() {
+        let report = write_link_bank(state, program, Some(&finished), cancelled, &mut |done, _| {
+            progress(ids.len() + written + done, ids.len() + to_write.max(written + for_link));
+        });
+        match report {
+            Ok(Some(report)) => run.sticks.push(StickStemsDto { name: LINK_NAME.to_owned(), report }),
+            Ok(None) => {}
+            Err(error) => run.sticks.push(StickStemsDto { name: LINK_NAME.to_owned(), report: refused(&error) }),
+        }
     }
     Ok(run)
 }
@@ -521,6 +714,15 @@ fn remove<R: tauri::Runtime>(
         }
         let report = on_reserved_stick(app, &stick, |stopped, _| write_to_stick(program, &stick, &[], &held, stopped, &mut |_, _| {}));
         done.push(StickStemsDto { name, report: report.unwrap_or_else(|error| refused(&error)) });
+    }
+    // The stem bank for LINK gives them up too. Counting none of the tracks
+    // that stay: only what was taken out is news here.
+    match write_link_bank(state, program, Some(&BTreeSet::new()), &|| false, &mut |_, _| {}) {
+        Ok(Some(report)) if report.removed > 0 || report.error.is_some() => {
+            done.push(StickStemsDto { name: LINK_NAME.to_owned(), report });
+        }
+        Ok(_) => {}
+        Err(error) => done.push(StickStemsDto { name: LINK_NAME.to_owned(), report: refused(&error) }),
     }
     Ok(done)
 }

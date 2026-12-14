@@ -504,12 +504,13 @@ impl Session {
         let unsupported_command_reporter = Arc::new(|transaction, command, player| {
             crate::sentry::capture_unsupported_link_database_command(transaction, command, player);
         });
-        let export = LinkExport::start_with_unsupported_command_reporter(
+        let export = LinkExport::start_with_stems(
             source,
             chosen,
             Ports::REKORDBOX,
             Some(unsupported_command_reporter),
             state.link_played(),
+            crate::stems::link_bank(state),
         )
         .map_err(|e| e.to_string())?;
         let rx3_activation = match rx3 {
@@ -596,6 +597,14 @@ impl Session {
     pub fn analysis_changed(&self) {
         if let Some(export) = &self.export {
             export.analysis_changed();
+        }
+    }
+
+    /// The stem bank changed: with stems in it, the stem player joins the
+    /// link (`rbl_link::LinkExport::stems_changed`).
+    pub fn stems_changed(&self) {
+        if let Some(export) = &self.export {
+            export.stems_changed();
         }
     }
 
@@ -758,6 +767,7 @@ mod rx3_interface_tests {
             master: MasterState::default(),
             link: LinkState::Up { number: 17 },
             mounted: vec![address],
+            stem_player: None,
         };
 
         let shown = players(None, &snapshot);
@@ -791,6 +801,7 @@ mod rx3_interface_tests {
             master: MasterState::default(),
             link: LinkState::Up { number: 17 },
             mounted: vec![address],
+            stem_player: None,
         };
 
         let shown = players(None, &snapshot);

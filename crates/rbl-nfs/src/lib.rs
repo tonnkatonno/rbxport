@@ -278,6 +278,12 @@ impl Server {
         mounts.values().any(|hosts| hosts.contains(&host))
     }
 
+    /// Whether `host` has the export called `export` mounted.
+    pub fn has_mounted(&self, export: &str, host: Ipv4Addr) -> bool {
+        let mounts = self.mounts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        mounts.get(export).is_some_and(|hosts| hosts.contains(&host))
+    }
+
     /// Sets the host group the exports are offered to (`<ip>/<netmask>`), which
     /// a CDJ requires in the EXPORT reply before it will mount.
     #[must_use]

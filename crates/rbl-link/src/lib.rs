@@ -29,12 +29,13 @@ pub mod join;
 pub mod watch;
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rbl_dbserver::session::CatalogHandler;
 use rbl_index::Library;
 
-pub use beacon::{LinkState, Player};
+pub use beacon::{LinkState, Player, StemPlayer};
 pub use catalog::{IndexCatalog, KeyNotation, KeyOrder, Played, Source};
 pub use rbl_dbserver::catalog::{ArtistRole, Edit, HotCueColour, PlayerCue, RootCategory, Sort, TrackColumn};
 pub use rbl_prolink::DeviceType;
@@ -171,6 +172,8 @@ pub struct Snapshot {
     /// The players that have mounted the library, by address: the ones a
     /// track can be sent to.
     pub mounted: Vec<Ipv4Addr>,
+    /// The stem player's number, while it is on the link.
+    pub stem_player: Option<u8>,
 }
 
 /// A running link export: the beacon and both servers, bound.
@@ -180,6 +183,35 @@ pub struct LinkExport {
     database: rbl_dbserver::net::Bound,
     files: rbl_nfs::net::Bound,
     catalog: Arc<IndexCatalog>,
+    /// The folder the stem maker keeps for the link, when stems go over it.
+    stem_bank: Option<PathBuf>,
+}
+
+/// The tracks a stem bank holds stems for, by the id a player knows them by:
+/// the keys of `tracks` in its `CDJMODS/index.json`, which is the index the
+/// Stems firmware mod reads. None for a bank with no index, or one that
+/// cannot be read.
+pub fn stem_bank_tracks(bank: &Path) -> std::collections::BTreeSet<u32> {
+    let index = bank.join(files::STEM_MODS).join("index.json");
+    let Ok(bytes) = std::fs::read(&index) else { return std::collections::BTreeSet::new() };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) => value
+            .get("tracks")
+            .and_then(serde_json::Value::as_object)
+            .map(|tracks| tracks.keys().filter_map(|id| id.parse().ok()).collect())
+            .unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(index = %index.display(), %error, "the stem bank's index could not be read");
+            std::collections::BTreeSet::new()
+        }
+    }
+}
+
+/// Whether a player of this model takes stems off the stem player: the one
+/// the route was measured on, a CDJ-2000NXS2 with the Stems firmware mod.
+/// Every other player is sent the track as rekordbox sends it.
+fn takes_stems(model: &str) -> bool {
+    model.contains("NXS2")
 }
 
 struct Facts {
@@ -217,17 +249,35 @@ impl LinkExport {
         Self::start_with_unsupported_command_reporter(source, interface, ports, None, Played::default())
     }
 
-    /// Starts Link Export and optionally observes generic unsupported database
-    /// requests without making the protocol layer depend on telemetry.
-    /// Players are told only this session's played tracks; every mark it
-    /// sets or clears is copied into `colour`, which the caller keeps so the
-    /// window's colouring outlives the session as rekordbox's does.
+    /// Starts Link Export as [`LinkExport::start_with_stems`] does, with no
+    /// stem bank.
     pub fn start_with_unsupported_command_reporter(
         source: Arc<dyn Source>,
         interface: Interface,
         ports: Ports,
         unsupported_command_reporter: Option<UnsupportedCommandReporter>,
         colour: Played,
+    ) -> Result<Self, LinkError> {
+        Self::start_with_stems(source, interface, ports, unsupported_command_reporter, colour, None)
+    }
+
+    /// Starts Link Export and optionally observes generic unsupported database
+    /// requests without making the protocol layer depend on telemetry.
+    /// Players are told only this session's played tracks; every mark it
+    /// sets or clears is copied into `colour`, which the caller keeps so the
+    /// window's colouring outlives the session as rekordbox's does.
+    ///
+    /// With a `stem_bank` — the folder the stem maker keeps for the link —
+    /// stems go over LINK too: the file server carries the stem player's USB
+    /// ([`files::exports_with_stems`]), and the stem player joins the link
+    /// once the bank holds a track's stems ([`LinkExport::stems_changed`]).
+    pub fn start_with_stems(
+        source: Arc<dyn Source>,
+        interface: Interface,
+        ports: Ports,
+        unsupported_command_reporter: Option<UnsupportedCommandReporter>,
+        colour: Played,
+        stem_bank: Option<PathBuf>,
     ) -> Result<Self, LinkError> {
         let library = source.library().ok_or(LinkError::NoLibrary)?;
         let catalog = Arc::new(IndexCatalog::new(Arc::clone(&source), Played::default()).with_colour(colour));
@@ -255,8 +305,19 @@ impl LinkExport {
         )
         .map_err(|e| LinkError::Bind(explain(&e, "UDP", ports.announce)))?;
         let number = beacon.number_cell();
+        if let Some(bank) = &stem_bank {
+            // Both folders exist from the start, so a deck that mounts the
+            // stem player's USB finds directories and not names without one.
+            for folder in [rbl_dbserver::session::STEM_FOLDER, files::STEM_MODS] {
+                if let Err(error) = std::fs::create_dir_all(bank.join(folder)) {
+                    tracing::warn!(bank = %bank.display(), folder, %error, "the stem bank's folder could not be made");
+                }
+            }
+        }
 
-        let mut handler = CatalogHandler::new(catalog.clone()).with_device(Arc::clone(&number));
+        let mut handler = CatalogHandler::new(catalog.clone())
+            .with_device(Arc::clone(&number))
+            .with_stem_player(beacon.stem_player().number_cell());
         if let Some(reporter) = unsupported_command_reporter {
             handler = handler.with_unsupported_command_reporter(reporter);
         }
@@ -279,7 +340,7 @@ impl LinkExport {
         let export_host = (!interface.address.is_loopback())
             .then(|| format!("{}/{}", interface.address, interface.netmask));
         let files = match rbl_nfs::net::Bound::start(
-            files::exports(&library),
+            files::exports_with_stems(&library, stem_bank.as_deref()),
             listen_on,
             ports.portmap,
             ports.mount,
@@ -300,15 +361,60 @@ impl LinkExport {
             address = %interface.address,
             database = %database.database_address(),
             nfs = %files.nfs_address(),
+            stem_bank = %stem_bank.as_deref().map_or_else(|| "none".to_owned(), |bank| bank.display().to_string()),
             "link export started"
         );
-        Ok(Self {
+        let export = Self {
             interface,
             beacon,
             database,
             files,
             catalog,
-        })
+            stem_bank,
+        };
+        export.stems_changed();
+        Ok(export)
+    }
+
+    /// After the stem bank changed: once it holds a track's stems the stem
+    /// player is asked for, and joins the link beside us. It is not taken
+    /// off again when the bank empties: a deck drops its mounts of us when
+    /// it sees the stem player leave ([`StemPlayer`]).
+    pub fn stems_changed(&self) {
+        let Some(bank) = &self.stem_bank else { return };
+        let stem = self.beacon.stem_player();
+        if !stem.wanted() {
+            let tracks = stem_bank_tracks(bank).len();
+            if tracks > 0 {
+                tracing::info!(tracks, "the stem bank holds stems; the stem player will join the link");
+                stem.want();
+            }
+        }
+    }
+
+    /// The stem player's number, while it is on the link.
+    pub fn stem_player(&self) -> Option<u8> {
+        self.beacon.stem_player().number()
+    }
+
+    /// Whether `track_id` goes to `player` off the stem player's USB: the
+    /// player is one that takes stems that way, the bank holds the track's,
+    /// and the player has the stem player's USB mounted.
+    fn by_stem_player(&self, player: &Player, track_id: u32) -> bool {
+        let (Some(bank), Some(stem)) = (&self.stem_bank, self.stem_player()) else { return false };
+        if !takes_stems(&player.name) || !stem_bank_tracks(bank).contains(&track_id) {
+            return false;
+        }
+        if !self.files.has_mounted(files::STEM_EXPORT, player.address) {
+            tracing::info!(
+                player = player.number,
+                track_id,
+                stem_player = stem,
+                "the track has stems, but the player has not mounted the stem player's USB; sent without them"
+            );
+            return false;
+        }
+        true
     }
 
     /// The beacon's announce and status ports, as bound.
@@ -324,6 +430,7 @@ impl LinkExport {
             master: self.beacon.master_state(),
             link: self.beacon.link_state(),
             mounted: self.files.mounted_hosts(),
+            stem_player: self.stem_player(),
         }
     }
 
@@ -381,19 +488,25 @@ impl LinkExport {
     /// Refused until the player has mounted the export, as rekordbox refuses
     /// a drag to a player (`NG mnt not complete`): a load command to a
     /// player with nothing mounted is a command it cannot follow.
+    ///
+    /// A track with stems in the stem bank goes to a player that takes them
+    /// as a track off the stem player's USB, which is the only source that
+    /// player's stems work from ([`StemPlayer`]).
     pub fn load_track(&self, player_number: u8, track_id: u32) -> std::io::Result<()> {
-        let address = self
+        let player = self
             .beacon
             .players()
             .into_iter()
-            .find(|p| p.number == player_number)
-            .map(|p| p.address);
-        if let Some(address) = address {
-            if !self.files.is_mounted(address) {
+            .find(|p| p.number == player_number);
+        if let Some(player) = &player {
+            if !self.files.is_mounted(player.address) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
                     format!("player {player_number} has not mounted the library yet"),
                 ));
+            }
+            if self.by_stem_player(player, track_id) {
+                return self.beacon.load_stem_track(player_number, track_id);
             }
         }
         self.beacon.load_track(player_number, track_id)

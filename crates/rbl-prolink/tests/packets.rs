@@ -774,3 +774,89 @@ fn rejection_disconnect_is_the_complete_pre_clear_41_byte_frame() {
     assert_eq!(rbl_prolink::rejection_disconnect(41, Ipv4Addr::UNSPECIFIED),
         hex("5173707431576d4a4f4c080072656b6f7264626f780000000000000000000000010300292900000000"));
 }
+
+// --- The stem player: a player with a USB, announced beside rekordbox -------
+
+/// A CDJ-2000NXS2's keep-alive on firmware 1.87 (player 3, 192.168.8.132),
+/// verbatim from the wire, 2026-12-14.
+const CAPTURED_NXS2_KEEP_ALIVE: &str =
+    "5173707431576d4a4f4c060043444a2d323030304e5853320000000000000000010200360301c83dfc030d57c0a80884030000000120";
+
+/// The status the first stem-player trial sent that CDJ-2000NXS2 as player 4,
+/// 2026-12-14: the deck's own packet with the track cleared and the USB marked
+/// in. The deck answered it by mounting `/C/` and asking about the USB.
+const SENT_STEM_PLAYER_STATUS: &str = "5173707431576d4a4f4c0a43444a2d323030304e5853320000000000000000010504010004000000000000000000000000000000000000320000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000100040400000000000000040000000000000000312e383700000000000000000084fffe001000007fffffff7fffffff00100000000000ffffffffff01ff00000000000000000000000000000000010000000000000000000010000000100000000000011f030000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001500000000000000000010320000000000";
+
+#[test]
+fn the_stem_players_keep_alive_is_a_cdj_2000nxs2s_byte_for_byte() {
+    let captured = hex(CAPTURED_NXS2_KEEP_ALIVE);
+    let ours = rbl_prolink::player_keep_alive(
+        rbl_prolink::STEM_PLAYER_NAME,
+        3,
+        [0xc8, 0x3d, 0xfc, 0x03, 0x0d, 0x57],
+        Ipv4Addr::new(192, 168, 8, 132),
+        3,
+    );
+    assert_eq!(ours, captured);
+    let decoded = KeepAlive::decode(&ours).unwrap();
+    assert_eq!(decoded.device_type, DeviceType::Cdj);
+    assert_eq!(decoded.device_number, 3);
+}
+
+#[test]
+fn the_stem_players_status_is_the_one_the_deck_accepted() {
+    let ours = rbl_prolink::player_status(rbl_prolink::STEM_PLAYER_NAME, 4, 1);
+    assert_eq!(ours.len(), rbl_prolink::PLAYER_STATUS_LEN);
+    assert_eq!(ours, hex(SENT_STEM_PLAYER_STATUS));
+}
+
+#[test]
+fn the_stem_players_status_says_usb_in_and_nothing_loaded() {
+    let packet = rbl_prolink::player_status(rbl_prolink::STEM_PLAYER_NAME, 2, 0x0102_0304);
+    assert_eq!(packet[0x0a], rbl_prolink::PLAYER_STATUS_KIND);
+    assert_eq!(rbl_prolink::status_device_name(&packet).unwrap(), rbl_prolink::STEM_PLAYER_NAME);
+    assert_eq!((packet[0x21], packet[0x24]), (2, 2), "the player's number, twice");
+    assert_eq!(&packet[0x28..0x30], &[0; 8], "no track: no source, slot, type or id");
+    assert_eq!(packet[0x6f], 0x00, "USB in");
+    assert_eq!(packet[0x73], 0x04, "no SD card");
+    assert_eq!(packet[0x7b], 0x00, "no track loaded");
+    assert_eq!(&packet[0xc8..0xcc], &[1, 2, 3, 4], "the packet counter");
+}
+
+#[test]
+fn a_load_from_another_devices_usb_names_that_device_and_slot() {
+    let ours = rbl_prolink::load_track_command(REKORDBOX_NAME, REKORDBOX_DEVICE_NUMBER, 3, 261_889_119);
+    let from_usb = rbl_prolink::load_track_command_from(
+        REKORDBOX_NAME,
+        REKORDBOX_DEVICE_NUMBER,
+        3,
+        4,
+        rbl_prolink::SLOT_USB,
+        261_889_119,
+    );
+    assert_eq!(from_usb.len(), rbl_prolink::LOAD_TRACK_LEN);
+    assert_eq!((from_usb[0x21], from_usb[0x24]), (REKORDBOX_DEVICE_NUMBER, REKORDBOX_DEVICE_NUMBER), "still sent by us");
+    assert_eq!((from_usb[0x28], from_usb[0x29], from_usb[0x2a]), (4, 3, 1), "player 4's USB, a rekordbox track");
+    // Nothing else differs from the command for our own slot.
+    let mut same = from_usb.clone();
+    same[0x28] = REKORDBOX_DEVICE_NUMBER;
+    same[0x29] = rbl_prolink::SLOT_REKORDBOX;
+    assert_eq!(same, ours);
+}
+
+#[test]
+fn the_stem_players_media_answer_names_its_usb() {
+    let packet = rbl_prolink::player_media_response(rbl_prolink::STEM_PLAYER_NAME, 4, rbl_prolink::SLOT_USB, "RBXPORT", 16_450, 188);
+    assert_eq!(packet.len(), rbl_prolink::MEDIA_RESPONSE_LEN);
+    assert_eq!(packet[0x0a], 0x06);
+    assert_eq!(rbl_prolink::status_device_name(&packet).unwrap(), rbl_prolink::STEM_PLAYER_NAME);
+    assert_eq!(packet[0x21], 4);
+    assert_eq!(&packet[0x24..0x28], &[0, 0, 0, 4], "the device asked about");
+    assert_eq!(&packet[0x28..0x2c], &[0, 0, 0, 3], "its USB slot");
+    let name: Vec<u8> = "RBXPORT".encode_utf16().flat_map(u16::to_be_bytes).collect();
+    assert_eq!(&packet[0x2c..0x2c + name.len()], name.as_slice());
+    assert_eq!(&packet[0xa6..0xa8], &16_450_u16.to_be_bytes());
+    assert_eq!((packet[0xaa], packet[0xab]), (1, 1), "rekordbox tracks, settings present");
+    assert_eq!(&packet[0xae..0xb0], &188_u16.to_be_bytes());
+    assert_ne!(&packet[0xb0..0xb8], &[0; 8], "a stick has a size");
+}
