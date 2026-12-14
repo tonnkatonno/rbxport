@@ -442,9 +442,12 @@ fn write_link_bank(
         let extra = extras.get(name);
         let alternates = extra.map_or(&[][..], |extra| &extra.alternate_paths);
         let source = source_audio(index.folder_path.get(row), alternates);
-        if !source.is_absolute() || !source.is_file() {
+        // A file that is not there now is asked for all the same: its disk may
+        // be unplugged. The stem maker says it is missing and leaves the
+        // track's stems alone, where a track left out loses them.
+        if !source.is_absolute() {
             // Left out of the request, which the stem maker refuses whole
-            // for a path it cannot follow; its stems leave the bank.
+            // for a path it cannot follow.
             if is_counted(id) {
                 report.problems.push(StemProblemDto { title, reason: "missing".to_owned(), detail: source.display().to_string() });
             }

@@ -229,10 +229,14 @@ fn stems_follow_their_tracks_onto_every_stick() {
     let analyses: Vec<&Value> = asked[2]["tracks"].as_array().unwrap().iter().map(|t| &t["analysis"]).collect();
     assert_eq!(analyses, [&Value::Null, &json!(rig.library.share_root.join("PIONEER/USBANLZ/P001/ANLZ0000.EXT")), &Value::Null]);
     rig.answer("stick", &[json!({ "state": "end", "removed": 1 })]);
-    rig.answer("link", &[line(0, "ready", ""), line(1, "ready", ""), json!({ "state": "end", "removed": 1 })]);
+    rig.answer("link", &[line(0, "failed", "missing"), line(1, "ready", ""), json!({ "state": "end", "removed": 1 })]);
+    // The first track's disk is unplugged meanwhile. It is asked for all the
+    // same: left out, it would lose its stems.
+    std::fs::rename(rig.path("1.mp3"), rig.path("unplugged")).unwrap();
     let removed = run(stems::remove_stems(rig.app.clone(), rig.app.state(), vec![two.clone()])).unwrap();
     assert_eq!(removed.iter().map(|s| (s.name.as_str(), s.report.removed)).collect::<Vec<_>>(), [("B", 1), ("LINK", 1)]);
     assert_eq!(in_bank(&rig.asked()[1]), [track(&one, "1.mp3"), track(&three, "3.mp3")]);
+    std::fs::rename(rig.path("unplugged"), rig.path("1.mp3")).unwrap();
 
     // Without the stem maker, Generate Stems says so, and an export to a
     // stick with stems says they were left alone.

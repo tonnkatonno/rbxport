@@ -133,6 +133,10 @@ track's audio file, `CDJMODS/` what it has on a USB, with the library's track
 ids in place of a USB's. It takes as much room as on a USB, some 200 MB a
 track, and 10 GB of the disk is left free.
 
+A marked track whose file cannot be reached, because its disk is not connected,
+keeps its stems there. They go when the track is no longer marked or has left
+the library.
+
 The stem player's database names each track `/RBX/<id>.<extension>`, the stem
 player's USB export (`/C/`) has the library under those names, and a track's
 stems are found in `CDJMODS/index.json` by that id.
