@@ -78,10 +78,23 @@ with its stems from beginning to end. The mod keeps some five seconds of the
 vocal, drums and harmonics files ahead of the playing position; with the track
 itself that is about 0.3 MB a second.
 
-When a stem is muted the mod also looks for a waveform of what is left,
-`stems-<what is heard>-waveform.EXT` beside the stem files
-(`stems-vocals-drums-waveform.EXT`). The stem maker writes none, and the player
-goes on showing the whole track's.
+### The waveform of what is heard
+
+With a stem muted the player shows the waveform of what is left, from a file
+beside the stem files, `stems-<what is heard>-waveform.EXT`
+(`stems-vocals-drums-waveform.EXT`). The stem maker writes one for each of the
+six combinations, on a USB as well as in the stem bank.
+
+Each is an analysis file with the two scrolling waveforms, `PWV5` and `PWV3`.
+The mod takes it only if they have exactly as many columns as the track's own,
+and shows the whole track's otherwise. So they are drawn to fit the track's
+analysis, in time and in height, and a track that is not analysed has none. The
+strip with the whole track needs no file of its own: the mod lowers each of its
+columns by as much as the scrolling waveform is lower there.
+
+Stems made without them get them at the next run, which for LINK is the next
+time it is turned on. That takes some three seconds a track; nothing is
+separated again.
 
 ### What the computer has to allow
 
@@ -135,13 +148,14 @@ on standard output. Anything on standard error goes to rbxport's log.
 ```json
 {"store": ["/music/a.mp3", "/music/b.flac"]}
 {"stick": "/media/usb", "make": [12, 40], "remove": [7], "keep_free": 1000000000}
-{"link": "/home/me/link-stems", "tracks": [{"id": 12, "source": "/music/a.mp3", "title": "A", "duration": 301}]}
+{"link": "/home/me/link-stems", "tracks": [{"id": 12, "source": "/music/a.mp3", "title": "A", "duration": 301, "analysis": "/home/me/share/PIONEER/USBANLZ/P001/ANLZ0000.EXT"}]}
 ```
 
 `make` and `remove` are track ids of the USB's `export.pdb`. `keep_free` may be
 left out: 5 % of the USB, at most 1 GB, stays free for the next export. `link`
 brings a stem bank in line with `tracks`: the missing stems are written, and
-those of any other track go.
+those of any other track go. `analysis` is the track's `.EXT` file, `null` if
+it was not analysed; on a USB the stem maker finds it through `export.pdb`.
 
 ```json
 {"item": 0, "state": "start"}
@@ -156,7 +170,7 @@ those of any other track go.
 | `state` of an item | Meaning | `reason` |
 | --- | --- | --- |
 | `ready` | Had its stems already | |
-| `done` | Made now | |
+| `done` | Made now, or had no waveforms yet | |
 | `skipped` | Cannot have stems | `format`, `rate` (not 44.1 kHz), `length` (over 50 minutes) |
 | `failed` | Did not work out this time | `missing`, `space`, `store`, `error` |
 

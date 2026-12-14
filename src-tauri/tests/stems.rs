@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rbl_db::fixture::{self, track_id, Shape};
+use rbl_db::LibraryLocation;
 use rbxport_lib::commands;
 use rbxport_lib::dto::ExportReportDto;
 use rbxport_lib::state::AppState;
@@ -36,6 +37,7 @@ echo "boom" >&2
 
 struct Rig {
     dir: tempfile::TempDir,
+    library: LibraryLocation,
     app: tauri::AppHandle<MockRuntime>,
 }
 
@@ -57,7 +59,7 @@ impl Rig {
         let state = AppState::with_backups(dir.path().join("backups"));
         let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
         let (library, _) = rbl_index::load(&db).unwrap();
-        state.set_library(library, false, db.schema().db_version, 0, location);
+        state.set_library(library, false, db.schema().db_version, 0, location.clone());
         let app = tauri::test::mock_app();
         app.manage(Arc::new(state));
 
@@ -68,7 +70,7 @@ impl Rig {
         for stick in ["A", "B"] {
             std::fs::create_dir(dir.path().join(stick)).unwrap();
         }
-        (Self { dir, app: app.handle().clone() }, app)
+        (Self { dir, library: location, app: app.handle().clone() }, app)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -204,8 +206,9 @@ fn stems_follow_their_tracks_onto_every_stick() {
 
     // The stem bank for LINK is one more place the stems go to, the whole of
     // it brought in line with the marked tracks, each by its own id in the
-    // library, which is what a player knows it by over LINK. A run counts
-    // its own tracks only.
+    // library, which is what a player knows it by over LINK, and with the
+    // analysis file a player gets its waveform from. A run counts its own
+    // tracks only.
     std::env::remove_var("RBXPORT_LINK_STEMS");
     std::env::set_var("RBXPORT_LINK_STEMS_DIR", rig.path("bank"));
     let in_bank = |request: &Value| -> Vec<(String, PathBuf)> {
@@ -214,6 +217,7 @@ fn stems_follow_their_tracks_onto_every_stick() {
         tracks.iter().map(|t| (t["id"].to_string(), PathBuf::from(t["source"].as_str().unwrap()))).collect()
     };
     let track = |id: &str, file: &str| (id.to_owned(), rig.path(file));
+    fixture::set_analysis_path(&rig.library, 2, "/PIONEER/USBANLZ/P001/ANLZ0000.DAT").unwrap();
     rig.answer("store", &[line(0, "ready", ""), end.clone()]);
     rig.answer("stick", &[line(0, "done", ""), end.clone()]);
     rig.answer("link", &[line(0, "ready", ""), line(1, "start", ""), line(1, "done", ""), line(2, "done", ""), end]);
@@ -222,6 +226,8 @@ fn stems_follow_their_tracks_onto_every_stick() {
     let asked = rig.asked();
     assert_eq!(asked.len(), 3, "{asked:?}");
     assert_eq!(in_bank(&asked[2]), [track(&one, "1.mp3"), track(&two, "2.mp3"), track(&three, "3.mp3")]);
+    let analyses: Vec<&Value> = asked[2]["tracks"].as_array().unwrap().iter().map(|t| &t["analysis"]).collect();
+    assert_eq!(analyses, [&Value::Null, &json!(rig.library.share_root.join("PIONEER/USBANLZ/P001/ANLZ0000.EXT")), &Value::Null]);
     rig.answer("stick", &[json!({ "state": "end", "removed": 1 })]);
     rig.answer("link", &[line(0, "ready", ""), line(1, "ready", ""), json!({ "state": "end", "removed": 1 })]);
     let removed = run(stems::remove_stems(rig.app.clone(), rig.app.state(), vec![two.clone()])).unwrap();

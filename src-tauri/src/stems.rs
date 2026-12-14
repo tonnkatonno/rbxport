@@ -402,6 +402,13 @@ pub(crate) fn link_bank(state: &AppState) -> Option<PathBuf> {
     Some(beside.unwrap_or(state_dir).join("link-stems"))
 }
 
+/// A track's `.EXT` analysis file, the one a player gets its waveform from;
+/// `None` for a track that was not analysed.
+fn analysis_file(share_root: &Path, extras: &rbl_db::export_info::TrackExtras) -> Option<PathBuf> {
+    let facts = extras.analysis.as_ref().filter(|facts| !facts.analysis_path.is_empty())?;
+    Some(rbl_anlz::sibling(&rbl_anlz::resolve(share_root, &facts.analysis_path), "EXT"))
+}
+
 /// Brings the stem bank in line with the marked tracks of the open library:
 /// takes out the stems of tracks no longer marked and writes the missing
 /// ones. The report counts the tracks of `counted`, or all of them when it
@@ -423,6 +430,7 @@ fn write_link_bank(
     let extras = state
         .read_db(|db| rbl_db::export_info::track_extras(db.connection(), &names))
         .map_err(|e| AppError::internal(e.to_string()))?;
+    let share_root = state.share_root();
     let is_counted = |id: u64| counted.is_none_or(|ids| ids.contains(&id));
     let mut report = StemsReportDto::default();
     let (mut ids, mut titles, mut tracks) = (Vec::new(), Vec::new(), Vec::new());
@@ -431,7 +439,8 @@ fn write_link_bank(
         let (Ok(number), Some(row)) = (u32::try_from(id), index.row_of_id(id)) else { continue };
         let row = row as usize;
         let title = index.title.get(row).to_owned();
-        let alternates = extras.get(name).map_or(&[][..], |extra| &extra.alternate_paths);
+        let extra = extras.get(name);
+        let alternates = extra.map_or(&[][..], |extra| &extra.alternate_paths);
         let source = source_audio(index.folder_path.get(row), alternates);
         if !source.is_absolute() || !source.is_file() {
             // Left out of the request, which the stem maker refuses whole
@@ -446,6 +455,8 @@ fn write_link_bank(
             "source": source,
             "title": title,
             "duration": index.length_sec.get(row).copied().unwrap_or(0),
+            // What a player shows with a stem muted is drawn to fit this.
+            "analysis": extra.and_then(|extra| analysis_file(&share_root, extra)),
         }));
         ids.push(id);
         titles.push(title);
