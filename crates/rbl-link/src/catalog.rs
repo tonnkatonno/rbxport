@@ -110,6 +110,10 @@ pub trait Source: Send + Sync {
     }
     /// The [`Played`] set changed, so the window can colour the rows again.
     fn played_changed(&self) {}
+    /// A player says it has played a track: it puts a track in its history
+    /// once it has played for a while. Called for every one it tells, whether
+    /// or not the library could take the entry.
+    fn track_played(&self, _track: u32) {}
 }
 
 /// Artwork larger than this is not sent: the protocol carries it whole in
@@ -288,6 +292,10 @@ impl IndexCatalog {
         let Some(library) = self.source.library() else {
             return false;
         };
+        // Told before the history is locked: what it starts is not part of it.
+        if let Edit::HistoryAdd { track } = *edit {
+            self.source.track_played(track);
+        }
         let mut history = self.link_history.lock();
         match *edit {
             Edit::HistoryAdd { track } => {
@@ -2560,6 +2568,35 @@ mod tests {
         fn played_changed(&self) {
             self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// A library that remembers which plays it was told of.
+    struct Told(Arc<Library>, Mutex<Vec<u32>>);
+
+    impl Source for Told {
+        fn library(&self) -> Option<Arc<Library>> {
+            Some(Arc::clone(&self.0))
+        }
+        fn share_root(&self) -> PathBuf {
+            PathBuf::from("/nonexistent")
+        }
+        fn details(&self, _id: &str) -> Option<rbl_db::details::TrackDetails> {
+            None
+        }
+        fn track_played(&self, track: u32) {
+            self.1.lock().push(track);
+        }
+    }
+
+    #[test]
+    fn a_play_a_player_tells_is_passed_on_though_the_library_cannot_take_it() {
+        let source = Arc::new(Told(Arc::new(library()), Mutex::new(Vec::new())));
+        let c = IndexCatalog::new(Arc::clone(&source) as Arc<dyn Source>, Played::default());
+        // `Told` writes no history, so each edit is refused, and each is passed on.
+        assert!(!c.edit(&Edit::HistoryAdd { track: 11 }));
+        assert!(!c.edit(&Edit::HistoryAdd { track: 10 }));
+        assert!(!c.edit(&Edit::HistoryAdd { track: 11 }));
+        assert_eq!(*source.1.lock(), [11, 10, 11]);
     }
 
     fn history_menu(c: &IndexCatalog) -> Vec<String> {

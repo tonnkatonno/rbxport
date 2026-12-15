@@ -807,6 +807,8 @@ function AppBody() {
       if (!live) return;
       stops.push(backend.onLinkStatus((status) => live && setLink(status)));
       stops.push(backend.onLinkPeers((peers) => live && setLinkPeers(peers)));
+      // A track a deck played had no stems: they are made, and this says so.
+      stops.push(backend.onStemsAuto(({ text, failed }) => live && setNote({ text, failed })));
       const [status, peers] = await Promise.all([backend.linkStatus(), backend.linkPeers()]);
       if (live) {
         setLink(status);

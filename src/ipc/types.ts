@@ -661,6 +661,11 @@ export interface Backend {
   removeStems(tracks: string[]): Promise<StickStems[]>;
   /** How far Generate Stems is. Returns its own unsubscribe. */
   onStemsProgress(listener: (progress: StemsProgress) => void): () => void;
+  /**
+   * What the stems that make themselves have to say: a deck played a track
+   * that had none. Returns its own unsubscribe.
+   */
+  onStemsAuto(listener: (said: StemsAuto) => void): () => void;
 
   /**
    * rekordbox's reference browse categories and sort options: what a
@@ -1679,6 +1684,16 @@ export interface StemsRun {
 export interface StemsProgress {
   done: number;
   total: number;
+}
+
+/**
+ * A line from the stems that make themselves, for the status bar. Its words
+ * come ready from the backend, as `stems.problem` does; `failed` is for a
+ * real trouble, not for a track that cannot have stems (not 44.1 kHz).
+ */
+export interface StemsAuto {
+  text: string;
+  failed: boolean;
 }
 
 /** What one destination got out of a sync: its report, or why it got none. */

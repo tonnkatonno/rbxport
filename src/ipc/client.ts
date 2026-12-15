@@ -15,7 +15,7 @@ import type {
   DatabaseDrive, EditHistoryState, ItunesLibrary, LibraryProblem, LibrarySummary, LinkPeerSeen, Meters,
   LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateReport, RowDto, ScriptRequest, Tick,
   TreeNode, ViewHandle, NextBuild, NextResult, GridAbApplied, GridAbRow, GridAbStatus,
-  SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist, StemsProgress, StemsRun, StickStems,
+  SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist, StemsAuto, StemsProgress, StemsRun, StickStems,
 } from "./types";
 import { tauriInvoke } from "./invoke";
 
@@ -351,6 +351,7 @@ async function realBackend(): Promise<Backend> {
     cancelStems: () => invoke<void>("cancel_stems"),
     removeStems: (tracks) => invoke<StickStems[]>("remove_stems", { tracks }),
     onStemsProgress: (listener) => subscribe<StemsProgress>("stems:progress", listener),
+    onStemsAuto: (listener) => subscribe<StemsAuto>("stems:auto", listener),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
     onExportProgress: (listener) => subscribe<ExportProgress>("export:progress", listener),

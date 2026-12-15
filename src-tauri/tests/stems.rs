@@ -23,15 +23,16 @@ use serde_json::{json, Value};
 use tauri::test::MockRuntime;
 use tauri::{Listener, Manager};
 
-/// Answers with the file named after the request's kind; with a `hang` file
-/// beside it, goes on until its input closes, as the real one does.
+/// Answers with the file named after the request's kind; to a request that
+/// holds what a `hang` file beside it says (any request, when it is empty),
+/// it goes on until its input closes, as the real one does.
 const STEM_MAKER: &str = r#"#!/bin/sh
 here=$(dirname "$0")
 read -r request
 printf '%s\n' "$request" >> "$here/requests"
 case $request in *'"store"'*) kind=store ;; *'"link"'*) kind=link ;; *) kind=stick ;; esac
 cat "$here/$kind"
-[ -e "$here/hang" ] && { cat > /dev/null; exit 130; }
+[ -e "$here/hang" ] && case $request in *"$(cat "$here/hang")"*) cat > /dev/null; exit 130 ;; esac
 echo "boom" >&2
 "#;
 
@@ -237,6 +238,164 @@ fn stems_follow_their_tracks_onto_every_stick() {
     assert_eq!(removed.iter().map(|s| (s.name.as_str(), s.report.removed)).collect::<Vec<_>>(), [("B", 1), ("LINK", 1)]);
     assert_eq!(in_bank(&rig.asked()[1]), [track(&one, "1.mp3"), track(&three, "3.mp3")]);
     std::fs::rename(rig.path("unplugged"), rig.path("1.mp3")).unwrap();
+
+    // A track a deck has played without stems gets them without being asked:
+    // separated into the store and written to the stem bank, to no stick,
+    // and never while a run someone asked for is going.
+    let state = Arc::clone(&rig.app.state::<Arc<AppState>>());
+    let heard: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let events: Arc<dyn Fn(&'static str, Value) + Send + Sync> = {
+        let heard = Arc::clone(&heard);
+        Arc::new(move |event, payload| {
+            assert_eq!(event, "stems:auto");
+            heard.lock().unwrap().push(payload);
+        })
+    };
+    let played = |index: u32| stems::played(&state, Arc::clone(&events), 10_000 + index);
+    let said = |count: usize| {
+        for _ in 0..3000 {
+            if heard.lock().unwrap().len() >= count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let brief = |request: &Value| match (request.get("store"), request.get("link")) {
+            (Some(files), _) => format!("store {files}"),
+            (_, Some(_)) => format!("link {:?}", request["tracks"].as_array().unwrap().iter().map(|t| &t["id"]).collect::<Vec<_>>()),
+            _ => "stick".to_owned(),
+        };
+        let heard: Vec<String> = heard.lock().unwrap().iter().map(|said| said["text"].to_string()).collect();
+        panic!("the stems that make themselves said {heard:#?}, and the stem maker was asked {:#?}", rig.asked().iter().map(brief).collect::<Vec<_>>());
+    };
+    let words = |index: usize| heard.lock().unwrap()[index]["text"].as_str().unwrap().to_owned();
+    let end = json!({ "state": "end", "removed": 0 });
+    let made = [line(0, "start", ""), line(0, "done", ""), end.clone()];
+    let ready = |count: usize| -> Vec<Value> {
+        (0..count).map(|item| line(item, "ready", "")).chain([end.clone()]).collect()
+    };
+    let (four, five) = (track_id(4), track_id(5));
+
+    rig.answer("store", &made);
+    rig.answer("link", &[line(0, "ready", ""), line(1, "ready", ""), line(2, "done", ""), end.clone()]);
+    played(4);
+    said(2);
+    assert_eq!(words(0), "Making stems for \"4\"");
+    assert_eq!(words(1), "Stems ready for \"4\": its next load has them");
+    assert_eq!(heard.lock().unwrap()[1]["failed"], false);
+    let asked = rig.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0], json!({ "store": [rig.path("4.mp3")] }));
+    // The bank holds it with the marked tracks.
+    assert_eq!(in_bank(&asked[1]), [track(&one, "1.mp3"), track(&three, "3.mp3"), track(&four, "4.mp3")]);
+    // A stick is not given it: the export carries the stems of the marked tracks only.
+    rig.answer("stick", &[end.clone()]);
+    rig.export("A", &[&four]);
+    assert_eq!(rig.asked(), [json!({ "stick": rig.path("A"), "make": [id_on(&rig.path("A"), &one)], "remove": [] })]);
+
+    // Switched off, nothing happens.
+    std::env::set_var("RBXPORT_AUTO_STEMS", "0");
+    played(5);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.asked().is_empty() && heard.lock().unwrap().len() == 2);
+    std::env::remove_var("RBXPORT_AUTO_STEMS");
+
+    // A track whose stems someone took off is let be: the one played after
+    // it is made, and it is not.
+    run(stems::remove_stems(rig.app.clone(), rig.app.state(), vec![five.clone()])).unwrap();
+    rig.asked();
+    rig.answer("link", &ready(3).into_iter().take(3).chain([line(3, "done", ""), end.clone()]).collect::<Vec<_>>());
+    played(5);
+    played(6);
+    said(4);
+    assert_eq!(words(3), "Stems ready for \"6\": its next load has them");
+    let asked = rig.asked();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0], json!({ "store": [rig.path("6.mp3")] }));
+
+    // One that cannot have stems is said so, not made, and is no trouble.
+    rig.answer("store", &[line(0, "start", ""), line(0, "skipped", "rate"), end.clone()]);
+    played(7);
+    said(6);
+    assert_eq!(words(5), "No stems for \"7\": not 44.1 kHz");
+    assert_eq!(heard.lock().unwrap()[5]["failed"], false);
+    assert_eq!(rig.asked(), [json!({ "store": [rig.path("7.mp3")] })]);
+
+    // A run someone asked for goes first, and the track waits for it.
+    // Only the request to separate that one track hangs, not a list of the bank that names it.
+    let alone = |file: &str| format!("[\"{}\"]", rig.path(file).display());
+    std::fs::write(rig.path("maker/hang"), alone("3.mp3")).unwrap();
+    rig.answer("store", &[]);
+    let manual = std::thread::scope(|scope| {
+        let running = scope.spawn(|| rig.generate(&[&three]).unwrap());
+        while !rig.path("maker/requests").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        played(8);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(rig.asked(), [json!({ "store": [rig.path("3.mp3")] })]);
+        assert_eq!(heard.lock().unwrap().len(), 6);
+        rig.answer("store", &made);
+        rig.answer("link", &ready(5));
+        stems::cancel_stems();
+        running.join().unwrap()
+    });
+    assert!(manual.tracks.stopped);
+    said(8);
+    assert_eq!(words(7), "Stems ready for \"8\": its next load has them");
+    let asked = rig.asked();
+    assert_eq!(asked[0], json!({ "store": [rig.path("8.mp3")] }));
+    assert_eq!(in_bank(&asked[1]).len(), 5, "{asked:?}");
+
+    // And a run someone asks for takes over from one that makes stems on its
+    // own, which has its turn again after it.
+    // It is in the middle of that track: started it, not done.
+    std::fs::write(rig.path("maker/hang"), alone("9.mp3")).unwrap();
+    rig.answer("store", &[line(0, "start", "")]);
+    played(9);
+    while !rig.path("maker/requests").exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::remove_file(rig.path("maker/hang")).unwrap();
+    assert_eq!(rig.asked(), [json!({ "store": [rig.path("9.mp3")] })]);
+    rig.answer("store", &[line(0, "start", ""), line(0, "ready", ""), end.clone()]);
+    rig.answer("link", &ready(7));
+    let manual = rig.generate(&[&track_id(20)]).unwrap();
+    assert_eq!((manual.tracks.ready, manual.tracks.stopped), (1, false));
+    said(11);
+    assert_eq!(words(10), "Stems ready for \"9\": its next load has them");
+    let asked = rig.asked();
+    assert_eq!(asked[0], json!({ "store": [rig.path("20.mp3")] }));
+    assert_eq!(asked[2], json!({ "store": [rig.path("9.mp3")] }), "{asked:?}");
+
+    // One that failed is said so as trouble, and asked again at its next play.
+    rig.answer("store", &[line(0, "start", ""), line(0, "failed", "error"), end.clone()]);
+    played(10);
+    said(13);
+    assert_eq!(words(12), "No stems for \"10\": the stem maker could not do it");
+    assert_eq!(heard.lock().unwrap()[12]["failed"], true);
+    played(10);
+    said(15);
+    assert_eq!(rig.asked(), [json!({ "store": [rig.path("10.mp3")] }), json!({ "store": [rig.path("10.mp3")] })]);
+
+    // Remove Stems takes a track's own stems off the bank as well, and the
+    // track is let be from then on.
+    let own = |track: &str| -> (bool, bool) {
+        let file: Value = serde_json::from_slice(&std::fs::read(rig.path("backups/stems-auto.json")).unwrap()).unwrap();
+        let library = file.as_object().unwrap().values().next().unwrap();
+        let has = |kind: &str| library[kind].as_array().unwrap().iter().any(|id| id.to_string() == track);
+        (has("made"), has("declined"))
+    };
+    assert_eq!(own("10004"), (true, false));
+    rig.answer("link", &ready(6));
+    run(stems::remove_stems(rig.app.clone(), rig.app.state(), vec![four.clone()])).unwrap();
+    let asked = rig.asked();
+    let bank = asked.iter().find(|request| request.get("link").is_some()).expect("the bank is brought in line");
+    assert!(!in_bank(bank).contains(&track(&four, "4.mp3")), "{asked:?}");
+    assert_eq!(own("10004"), (false, true));
+    played(4);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.asked().is_empty() && heard.lock().unwrap().len() == 15);
 
     // Without the stem maker, Generate Stems says so, and an export to a
     // stick with stems says they were left alone.

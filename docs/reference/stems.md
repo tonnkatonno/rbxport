@@ -22,6 +22,7 @@ installed, and nothing else changes.
 | ↳ then, at once | Connected USBs that hold any of the tracks get their stems, and so does the stem bank for LINK. |
 | Any export to a USB | Stems of the marked tracks on it are written once the export has finished. |
 | LINK turned on | The stem bank is brought in line with the marked tracks. |
+| A deck has played a track that has none | It is made on its own, for the stem bank only ([below](#stems-that-make-themselves)). |
 | Remove Stems | The marks go, and connected USBs and the stem bank give those stems up. The store keeps its copy. |
 
 The player finds stems by the track's id in `export.pdb`, and a track has one
@@ -127,15 +128,16 @@ take it back, delete the file and restart.
 
 ### The stem bank
 
-LINK serves the marked tracks' stems from a folder on this computer,
-`link-stems` beside the [backups](backups.md). `RBX/` has a link to each marked
-track's audio file, `CDJMODS/` what it has on a USB, with the library's track
-ids in place of a USB's. It takes as much room as on a USB, some 200 MB a
+LINK serves the stems of the marked tracks, and of the tracks that
+[made their own](#stems-that-make-themselves), from a folder on this computer,
+`link-stems` beside the [backups](backups.md). `RBX/` has a link to the audio
+file of each of those tracks, `CDJMODS/` what it has on a USB, with the
+library's track ids in place of a USB's. It takes as much room as on a USB, some 200 MB a
 track, and 10 GB of the disk is left free.
 
-A marked track whose file cannot be reached, because its disk is not connected,
-keeps its stems there. They go when the track is no longer marked or has left
-the library.
+A track whose file cannot be reached, because its disk is not connected, keeps
+its stems there. They go when the track is no longer marked, or one of those
+that made their own, or has left the library.
 
 The stem player's database names each track `/RBX/<id>.<extension>`, the stem
 player's USB export (`/C/`) has the library under those names, and a track's
@@ -143,6 +145,43 @@ stems are found in `CDJMODS/index.json` by that id.
 
 `RBXPORT_LINK_STEMS=0` turns all of it off, and `RBXPORT_LINK_STEMS_DIR` names
 another folder for the bank.
+
+## Stems that make themselves
+
+A track that a deck has played and that has no stems gets them without being
+asked, so that its next load has them. A stem takes effect at a load, not in
+the track that is playing.
+
+A deck tells that it has played a track once it has played for a while: it asks
+to put the track in its history, about a minute after the load (seen in the log
+of a CDJ-2000NXS2 on 2026-12-14). If a player that takes stems is on the link
+(the name has `NXS2` in it), then:
+
+1. A track that has stems, or that someone took them off with Remove Stems, is
+   let be. So is one whose file cannot be reached now.
+2. The stem maker separates it into the store, as Generate Stems does, with
+   nothing but the processor that is left over (`nice -n 19`), one track at a
+   time, so that what is playing is not slowed by it. A track the Double Drop
+   Searcher has separated is there at once.
+3. The stem bank is brought in line, and the status bar says the track has its
+   stems.
+
+A run someone asks for, Generate Stems or Remove Stems, comes first: it stops
+the one that makes stems on its own, which has its turn again after it. A track
+that cannot have stems (not 44.1 kHz, over 50 minutes, a format the stem maker
+does not read) is said so once, and is not asked again until the application is
+restarted. After any other failure it is asked again at its next play.
+
+These stems go to the stem bank, not to a USB: an export brings the stems of
+the marked tracks, which take some 200 MB each. The tracks that made their own
+are kept in `stems-auto.json` beside `stems.json`, as
+`{"<djmdProperty.DBID>": {"made": [djmdContent ids], "declined": [ids]}}`.
+`made` is what the bank holds for them, and `declined` the tracks Remove Stems
+took the stems off, which do not make themselves again; Generate Stems on a
+track marks it and clears both. A library that has none has no file.
+
+`RBXPORT_AUTO_STEMS=0` turns it off. Without the stem maker, or with
+`RBXPORT_LINK_STEMS=0`, nothing happens.
 
 ## The stem maker's protocol
 
@@ -194,6 +233,9 @@ stems in line with `export.pdb`, whether it is stopped or not.
 | The job, and what it says | `src/lib/stems.ts`, `stems` in `src/app/App.tsx` |
 | Progress on the USB | state and unit `stems` in `src/lib/exportProgress.ts` |
 | The stem bank, and the stem player joining | `write_link_bank` and `join_link` in `src-tauri/src/stems.rs` |
+| A deck's report of a play | `Source::track_played` in `crates/rbl-link/src/catalog.rs`, `StateSource` in `src-tauri/src/link.rs` |
+| Stems that make themselves, `stems-auto.json` | `src-tauri/src/stems/auto.rs`, `Own` in `src-tauri/src/stems.rs` |
+| What it says in the status bar | `stems:auto`, `onStemsAuto` in `src/ipc/client.ts`, `src/app/App.tsx` |
 | The stem player on the network | `StemPlayer` in `crates/rbl-link/src/beacon.rs` |
 | Its servers, and which loads go to it | `attach_stems` and `load_track` in `crates/rbl-link/src/lib.rs` |
 | Its address | `crates/rbl-link/src/stem_address.rs` |

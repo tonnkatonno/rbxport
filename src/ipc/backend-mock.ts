@@ -2401,6 +2401,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     cancelStems: () => { stemsStopped = true; return Promise.resolve(); },
     removeStems: (tracks) => wait(stemsOnSticks(tracks, (count) => ({ removed: count }))),
     onStemsProgress: (listener) => { stemsListeners.add(listener); return () => { stemsListeners.delete(listener); }; },
+    // No decks in a browser, so no track a deck has played.
+    onStemsAuto: () => () => {},
 
     // No windows in a browser: the shell draws the manager over itself.
     openReportWindow: () => wait(false),

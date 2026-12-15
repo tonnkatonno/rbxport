@@ -17,6 +17,9 @@
 //! serves as a player's USB (`rbl_link::StemPlayer`). It is brought in line
 //! with the marks when LINK is turned on and after Generate Stems and Remove
 //! Stems ([`write_link_bank`]).
+//!
+//! A track a deck has played without stems gets them without being asked
+//! ([`auto`]); those go to the stem bank only, not to any stick.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -35,6 +38,10 @@ use tauri::{Manager, State};
 use crate::commands::{blocking, on_reserved_stick, source_audio};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::state::AppState;
+
+mod auto;
+
+pub use auto::played;
 
 /// Names the stem maker to run instead of the installed one.
 const TOOL_ENV: &str = "RBXPORT_STEM_TOOL";
@@ -138,8 +145,28 @@ fn ask(
     cancelled: &dyn Fn() -> bool,
     hear: &mut dyn FnMut(usize, &Event),
 ) -> AppResult<Option<Event>> {
+    ask_how(program, request, false, cancelled, hear)
+}
+
+/// [`ask`], and with `lowly` the stem maker takes only what the processor has
+/// to spare, as for stems nobody is waiting for, so that a set which is
+/// playing does not wait on them.
+fn ask_how(
+    program: &Path,
+    request: &serde_json::Value,
+    lowly: bool,
+    cancelled: &dyn Fn() -> bool,
+    hear: &mut dyn FnMut(usize, &Event),
+) -> AppResult<Option<Event>> {
     let failed = |detail: String| AppError::new(ErrorKind::Internal, "The stem maker stopped unexpectedly.").with_detail(detail);
-    let mut child = Command::new(program)
+    let mut command = if lowly && cfg!(unix) {
+        let mut command = Command::new("nice");
+        command.args(["-n", "19"]).arg(program);
+        command
+    } else {
+        Command::new(program)
+    };
+    let mut child = command
         .arg("gep")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -298,6 +325,48 @@ fn library_id(state: &AppState) -> AppResult<u64> {
         .map_err(|e| AppError::internal(e.to_string()))
 }
 
+/// What the stems that make themselves ([`auto`]) keep for one library,
+/// in `stems-auto.json` beside `stems.json`, as `{"<djmdProperty.DBID>": …}`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Own {
+    /// Tracks whose stems were made after a deck played them. They are in the
+    /// stem bank for LINK, and on no stick: a stick gets the stems of the
+    /// tracks someone marked, which takes some 200 MB a track of it.
+    made: BTreeSet<u64>,
+    /// Tracks whose stems someone took off. They do not make themselves again,
+    /// until someone generates them.
+    declined: BTreeSet<u64>,
+}
+
+fn own_path(state: &AppState) -> PathBuf {
+    state.backup_dir().join("stems-auto.json")
+}
+
+fn read_own(state: &AppState) -> BTreeMap<u64, Own> {
+    std::fs::read(own_path(state)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Changes what one library keeps of its own. Nothing is written for a
+/// library that has nothing to keep, so one that never uses this has no file.
+fn change_own<T>(state: &AppState, library: u64, change: impl FnOnce(&mut Own) -> T) -> AppResult<T> {
+    let _one_at_a_time = MARKS.lock();
+    let mut all = read_own(state);
+    let own = all.entry(library).or_default();
+    let changed = change(own);
+    if own.made.is_empty() && own.declined.is_empty() {
+        all.remove(&library);
+    }
+    if all.is_empty() && !own_path(state).exists() {
+        return Ok(changed);
+    }
+    let bytes = serde_json::to_vec(&all).map_err(|e| AppError::internal(e.to_string()))?;
+    std::fs::create_dir_all(state.backup_dir())
+        .and_then(|()| rbl_core::durable::write(&own_path(state), &bytes))
+        .map_err(|e| AppError::new(ErrorKind::ReadOnly, "The list of tracks whose stems made themselves could not be saved.").with_detail(e.to_string()))?;
+    Ok(changed)
+}
+
 // --- sticks ---------------------------------------------------------------
 
 /// A track on a stick: its id in `export.pdb`, the library's, and its title.
@@ -425,7 +494,9 @@ fn write_link_bank(
     let Some(bank) = link_bank(state) else { return Ok(None) };
     let library = library_id(state)?;
     let index = state.library()?;
-    let marked = read_marks(state).remove(&library).unwrap_or_default();
+    let mut marked = read_marks(state).remove(&library).unwrap_or_default();
+    // The stems that made themselves are in the bank like the marked ones.
+    marked.extend(read_own(state).remove(&library).map(|own| own.made).unwrap_or_default());
     let names: Vec<String> = marked.iter().map(u64::to_string).collect();
     let extras = state
         .read_db(|db| rbl_db::export_info::track_extras(db.connection(), &names))
@@ -694,6 +765,10 @@ fn generate<R: tauri::Runtime>(
             if let Err(error) = change_marks(state, library, |marks| marks.insert(id)) {
                 tracing::warn!(%error, "stems");
             }
+            // Asked for, so it is marked now, whatever it was before.
+            if let Err(error) = change_own(state, library, |own| (own.made.remove(&id), own.declined.remove(&id))) {
+                tracing::warn!(%error, "stems");
+            }
             finished.insert(id);
         }
         progress(item + 1, ids.len() + to_write);
@@ -756,6 +831,12 @@ fn remove<R: tauri::Runtime>(
     let library = library_id(state)?;
     let chosen: BTreeSet<u64> = tracks.iter().filter_map(|track| track.parse().ok()).collect();
     change_marks(state, library, |marks| marks.retain(|id| !chosen.contains(id)))?;
+    change_own(state, library, |own| {
+        for &id in &chosen {
+            own.made.remove(&id);
+            own.declined.insert(id);
+        }
+    })?;
     let mut done = Vec::new();
     for (name, stick) in sticks {
         let held = on_stick(state, &stick, library, &chosen);

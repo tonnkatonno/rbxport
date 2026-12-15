@@ -292,6 +292,15 @@ impl Source for StateSource {
         (self.1)(PLAYED_CHANGED, serde_json::Value::Null);
     }
 
+    /// A deck has played a track: if it has no stems, they are made, when a
+    /// deck that can use them is on the link ([`crate::stems::played`]).
+    fn track_played(&self, track: u32) {
+        let Some(state) = self.0.upgrade() else { return };
+        if state.with_link(Session::has_stem_deck) == Some(true) {
+            crate::stems::played(&state, Arc::clone(&self.1), track);
+        }
+    }
+
     fn library(&self) -> Option<Arc<rbl_index::Library>> {
         self.0.upgrade()?.library().ok()
     }
@@ -621,6 +630,11 @@ impl Session {
         if let Some(export) = &self.export {
             export.analysis_changed();
         }
+    }
+
+    /// Whether a player that takes stems is on the link.
+    pub fn has_stem_deck(&self) -> bool {
+        self.export.as_ref().is_some_and(LinkExport::has_stem_deck)
     }
 
     /// The interface this session runs on, when the stem player is not

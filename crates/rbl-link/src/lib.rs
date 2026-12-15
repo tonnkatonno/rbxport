@@ -266,7 +266,7 @@ pub fn stem_bank_tracks(bank: &Path) -> std::collections::BTreeSet<u32> {
 /// Whether a player of this model takes stems off the stem player: the one
 /// the route was measured on, a CDJ-2000NXS2 with the Stems firmware mod.
 /// Every other player is sent the track as rekordbox sends it.
-fn takes_stems(model: &str) -> bool {
+pub fn takes_stems(model: &str) -> bool {
     model.contains("NXS2")
 }
 
@@ -538,6 +538,13 @@ impl LinkExport {
     /// The beacon's announce and status ports, as bound.
     pub fn beacon_ports(&self) -> (u16, u16) {
         (self.beacon.announce_port(), self.beacon.status_port())
+    }
+
+    /// Whether a player that takes stems ([`takes_stems`]) has been heard
+    /// from. It looks at the players and at nothing else, as a request on one
+    /// of the servers has no time for the rest of [`Self::snapshot`].
+    pub fn has_stem_deck(&self) -> bool {
+        self.beacon.players().iter().any(|player| takes_stems(&player.name))
     }
 
     pub fn snapshot(&self) -> Snapshot {

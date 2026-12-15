@@ -200,6 +200,13 @@ With LINK on, a track that has stems takes them along to a modded player:
 
 It takes player number 4, or the next one down that no deck uses.
 
+A track a deck has played, and that has no stems, gets them on its own, when a
+modded player is on the network: the status bar says "Making stems for …" and
+then that its next load has them. They are made a track at a time with what the
+processor has to spare, go to LINK and not to a USB, and **Generate Stems** and
+**Remove Stems** come first. A track whose stems you took off with **Remove
+Stems** is left without. `RBXPORT_AUTO_STEMS=0` turns it off.
+
 Linux needs one command first, once. Without it LINK works as before, and the
 status bar says what is missing:
 
