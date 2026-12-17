@@ -506,7 +506,7 @@ impl LinkSession {
     /// track without cues, which a player reads as success. A track the
     /// catalog cannot read keeps RBX's `0x32` refusal.
     fn extended_cue_list(&self, message: &Message, track: u32) -> Vec<Message> {
-        match self.catalog.analysis(track, &Analysis::ExtendedCueList) {
+        match self.catalog.extended_cues(self.player, track) {
             Some(blob) if blob.is_empty() => vec![Message::new(
                 message.transaction,
                 kind::EXTENDED_CUES_REPLY,

@@ -280,7 +280,7 @@ fn stems_follow_their_tracks_onto_every_stick() {
     played(4);
     said(2);
     assert_eq!(words(0), "Making stems for \"4\"");
-    assert_eq!(words(1), "Stems ready for \"4\": its next load has them");
+    assert_eq!(words(1), "Stems ready for \"4\"");
     assert_eq!(heard.lock().unwrap()[1]["failed"], false);
     let asked = rig.asked();
     assert_eq!(asked.len(), 2, "{asked:?}");
@@ -307,7 +307,7 @@ fn stems_follow_their_tracks_onto_every_stick() {
     played(5);
     played(6);
     said(4);
-    assert_eq!(words(3), "Stems ready for \"6\": its next load has them");
+    assert_eq!(words(3), "Stems ready for \"6\"");
     let asked = rig.asked();
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert_eq!(asked[0], json!({ "store": [rig.path("6.mp3")] }));
@@ -341,7 +341,7 @@ fn stems_follow_their_tracks_onto_every_stick() {
     });
     assert!(manual.tracks.stopped);
     said(8);
-    assert_eq!(words(7), "Stems ready for \"8\": its next load has them");
+    assert_eq!(words(7), "Stems ready for \"8\"");
     let asked = rig.asked();
     assert_eq!(asked[0], json!({ "store": [rig.path("8.mp3")] }));
     assert_eq!(in_bank(&asked[1]).len(), 5, "{asked:?}");
@@ -363,7 +363,7 @@ fn stems_follow_their_tracks_onto_every_stick() {
     let manual = rig.generate(&[&track_id(20)]).unwrap();
     assert_eq!((manual.tracks.ready, manual.tracks.stopped), (1, false));
     said(11);
-    assert_eq!(words(10), "Stems ready for \"9\": its next load has them");
+    assert_eq!(words(10), "Stems ready for \"9\"");
     let asked = rig.asked();
     assert_eq!(asked[0], json!({ "store": [rig.path("20.mp3")] }));
     assert_eq!(asked[2], json!({ "store": [rig.path("9.mp3")] }), "{asked:?}");

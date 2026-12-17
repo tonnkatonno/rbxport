@@ -101,7 +101,7 @@ it("says where the stems are on the link, or why there are none", async () => {
   const problem = "No stems over LINK: not allowed to bind UDP port 111.";
   held.backend.linkStatus.mockResolvedValue({ ...off, on: true, state: "up", stems: { player: 4, problem: null } });
   await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
-  expect(host.textContent).toContain("select the USB of player 4");
+  expect(host.textContent).toContain("loaded again from the USB of player 4");
   expect(host.querySelector('[role="alert"]')).toBeNull();
   const listener = held.backend.onLinkStatus.mock.calls[0]![0] as (status: LinkStatus) => void;
   act(() => listener({ ...off, on: true, state: "up", stems: { player: null, problem } }));

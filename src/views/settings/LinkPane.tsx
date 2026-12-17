@@ -142,7 +142,7 @@ export function LinkPane() {
             <p className={styles.linkHelp}>On your player, open <b>LINK</b> and select <b>rekordbox</b>.</p>
           ) : null}
           {link?.on && link.stems?.player ? (
-            <p className={styles.linkHelp}>For tracks with their stems, select the USB of player <b>{link.stems.player}</b> instead.</p>
+            <p className={styles.linkHelp}>A track with stems that you load from <b>rekordbox</b> is loaded again from the USB of player <b>{link.stems.player}</b>, which carries them. One you have started or moved in is loaded again once it stands still, off air, and returns to where it stood if the player's <b>AUTO CUE LEVEL</b> is <b>MEMORY</b>.</p>
           ) : null}
         </div>
         {link !== null && !link.on && link.problem ? null : (

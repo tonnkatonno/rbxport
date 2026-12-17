@@ -61,11 +61,54 @@ stems of the marked tracks.
 | --- | --- | --- |
 | Dropped on a deck in rbxport, deck marked `STEMS` | the stem player's USB if the track has stems, `rekordbox` if not | yes, where there are any |
 | Browsed on the deck, the stem player's USB | the stem player's USB | yes, where there are any |
-| Browsed on the deck, `rekordbox` | `rekordbox` | no, as before |
+| Browsed on the deck, `rekordbox` | `rekordbox`, then the stem player's USB | yes, once it is sent again (below) |
 
 A deck is marked `STEMS` once its model is one that takes them (the name has
 `NXS2` in it) and it has mounted the stem player's USB. Every other load, and
 every other model, goes as it did without stems.
+
+### A load that went without its stems is done again
+
+A deck that took a track from `rekordbox`, or from the stem player's USB before
+its stems were made, is sent the same track once more off that USB, with the
+load command a drop uses, as soon as the bank holds its stems
+(`LinkExport::hand_over_stems`, looked at twice a second). A load starts a
+track over, so it is sent only while nothing is being done with it:
+
+- either the load was seen happening, and the deck has not played, cued or
+  searched the track since and stands on the beat the load left it at;
+- or the track is at rest: paused or cued on one beat for five seconds, and
+  not on air on the mixer. A track that is playing is never sent;
+- once: a deck that does not take the track that way is not sent it again
+  until it has held another.
+
+LINK has no command that moves a player's playhead: the load command names a
+track and nothing else. What does move it is the player's own `AUTO CUE` on
+`MEMORY`, which cues a track it loads at its first memory cue. So a track at
+rest that had been moved in is loaded again with a memory cue at the beat the
+deck said it was on, and without the track's memory cues before that one, given
+to that deck only and only until the load is in (`IndexCatalog::stand_at`). The
+deck shows that cue until it loads something else, and the place is to the
+beat, which is as fine as a deck says where it is. A deck that three seconds
+after the load is not within a beat of the place is not on `MEMORY`: it has
+started the track at the beginning once, and from then on it is sent only what
+it has not moved in, until it leaves the link.
+
+Seen on a CDJ-2000NXS2 on 2026-12-17, `AUTO CUE LEVEL` on `MEMORY`: two tracks
+moved in and left paused, off air, were sent again five seconds after they
+stood still, and came back with their stems. The log shows `the player went
+back to where its track stood` at debug level when the check above passes, and
+the warning when it does not.
+
+A deck does not load again what it already holds from the same place. Seen on a
+CDJ-2000NXS2 on 2026-12-16: sent the load of a track it held from the stem
+player's USB, it asked the database about the track again and read no file, so
+no stems. A deck that took a track off that USB before its stems were made is
+therefore sent `rekordbox`'s first, and the stem player's once it has that in;
+it loads twice. A track dropped on such a deck again goes the same way.
+
+A deck that is playing goes on playing: it has the stems the next time it loads
+the track.
 
 The stem player joins about three seconds after LINK has its own number, and
 only when the stem bank holds stems. It takes the highest of the player numbers
@@ -148,29 +191,38 @@ another folder for the bank.
 
 ## Stems that make themselves
 
-A track that a deck has played and that has no stems gets them without being
-asked, so that its next load has them. A stem takes effect at a load, not in
-the track that is playing.
+A track without stems gets them without being asked:
 
-A deck tells that it has played a track once it has played for a while: it asks
-to put the track in its history, about a minute after the load (seen in the log
-of a CDJ-2000NXS2 on 2026-12-14). If a player that takes stems is on the link
-(the name has `NXS2` in it), then:
+- when a deck has it in, from `rekordbox` or from the stem player's USB,
+  dropped or browsed: its status says so (`Source::track_loaded`);
+- when a player of the application loads it (`deck_load`);
+- and, should a load have been missed, when a deck tells it has played it.
+  A deck does that 60 seconds after play began: it asks to put the track in
+  its history, once for a load. Three plays on three decks were seen in the
+  log, on 2026-12-14 and 15, each to the second after play began, and a pause
+  had the 60 seconds begin again.
+
+If a player that takes stems is on the link (the name has `NXS2` in it), then:
 
 1. A track that has stems, or that someone took them off with Remove Stems, is
    let be. So is one whose file cannot be reached now.
 2. The stem maker separates it into the store, as Generate Stems does, with
    nothing but the processor that is left over (`nice -n 19`), one track at a
-   time, so that what is playing is not slowed by it. A track the Double Drop
-   Searcher has separated is there at once.
+   time, the one loaded last first. A track the Double Drop Searcher has
+   separated is there at once.
 3. The stem bank is brought in line, and the status bar says the track has its
-   stems.
+   stems. A deck that still holds it and has not played it is sent it again
+   with them ([above](#a-load-that-went-without-its-stems-is-done-again)).
+
+A stem takes effect at a load only: the mod looks for a track's stems when it
+loads it. A track that is playing when its stems are ready has them the next
+time it is loaded.
 
 A run someone asks for, Generate Stems or Remove Stems, comes first: it stops
 the one that makes stems on its own, which has its turn again after it. A track
 that cannot have stems (not 44.1 kHz, over 50 minutes, a format the stem maker
 does not read) is said so once, and is not asked again until the application is
-restarted. After any other failure it is asked again at its next play.
+restarted. After any other failure it is asked again at its next load or play.
 
 These stems go to the stem bank, not to a USB: an export brings the stems of
 the marked tracks, which take some 200 MB each. The tracks that made their own
@@ -233,7 +285,8 @@ stems in line with `export.pdb`, whether it is stopped or not.
 | The job, and what it says | `src/lib/stems.ts`, `stems` in `src/app/App.tsx` |
 | Progress on the USB | state and unit `stems` in `src/lib/exportProgress.ts` |
 | The stem bank, and the stem player joining | `write_link_bank` and `join_link` in `src-tauri/src/stems.rs` |
-| A deck's report of a play | `Source::track_played` in `crates/rbl-link/src/catalog.rs`, `StateSource` in `src-tauri/src/link.rs` |
+| A deck's load and its report of a play | `Source::track_loaded` and `track_played` in `crates/rbl-link/src/catalog.rs`, `StateSource` in `src-tauri/src/link.rs` |
+| Sending a load again with its stems | `Held` and `follow_load` in `crates/rbl-link/src/beacon.rs`, `hand_over_stems` in `crates/rbl-link/src/lib.rs`, the reporter in `src-tauri/src/link.rs` |
 | Stems that make themselves, `stems-auto.json` | `src-tauri/src/stems/auto.rs`, `Own` in `src-tauri/src/stems.rs` |
 | What it says in the status bar | `stems:auto`, `onStemsAuto` in `src/ipc/client.ts`, `src/app/App.tsx` |
 | The stem player on the network | `StemPlayer` in `crates/rbl-link/src/beacon.rs` |

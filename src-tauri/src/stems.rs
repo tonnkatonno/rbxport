@@ -18,8 +18,9 @@
 //! with the marks when LINK is turned on and after Generate Stems and Remove
 //! Stems ([`write_link_bank`]).
 //!
-//! A track a deck has played without stems gets them without being asked
-//! ([`auto`]); those go to the stem bank only, not to any stick.
+//! A track without stems that is loaded on a deck, or played, gets them
+//! without being asked ([`auto`]); those go to the stem bank only, not to any
+//! stick.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -41,7 +42,7 @@ use crate::state::AppState;
 
 mod auto;
 
-pub use auto::played;
+pub use auto::{loaded, played};
 
 /// Names the stem maker to run instead of the installed one.
 const TOOL_ENV: &str = "RBXPORT_STEM_TOOL";
@@ -330,7 +331,7 @@ fn library_id(state: &AppState) -> AppResult<u64> {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Own {
-    /// Tracks whose stems were made after a deck played them. They are in the
+    /// Tracks whose stems made themselves. They are in the
     /// stem bank for LINK, and on no stick: a stick gets the stems of the
     /// tracks someone marked, which takes some 200 MB a track of it.
     made: BTreeSet<u64>,

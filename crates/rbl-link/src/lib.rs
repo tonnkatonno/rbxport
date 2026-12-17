@@ -29,6 +29,7 @@ pub mod join;
 pub mod stem_address;
 pub mod watch;
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -194,7 +195,40 @@ pub struct LinkExport {
     catalog: Arc<IndexCatalog>,
     /// The stem player's side, once it is attached.
     stem: parking_lot::Mutex<Option<StemSide>>,
+    /// Per player number, the load [`LinkExport::hand_over_stems`] looked at
+    /// last.
+    offers: parking_lot::Mutex<HashMap<u8, Offer>>,
+    /// Players that did not go back to where their track stood when it was
+    /// loaded again: their `AUTO CUE` level is not `MEMORY`. A track moved in
+    /// is left alone on them for as long as they stay on the link.
+    loses_place: parking_lot::Mutex<HashSet<u8>>,
 }
+
+/// What [`LinkExport::hand_over_stems`] keeps of one player, for the track it
+/// holds. A player that does not take a load it is sent is not sent it again.
+#[derive(Debug, Default, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools, reason = "independent things done with one player's track")]
+struct Offer {
+    track: u32,
+    /// The load looked at last.
+    load: u64,
+    /// That load came with its stems.
+    has_them: bool,
+    /// Sent `rekordbox`'s, to have it from somewhere else than the stem
+    /// player's USB.
+    put_back: bool,
+    /// Sent off the stem player's USB.
+    sent: bool,
+    /// The beat the player is to stand at again, when its track had been
+    /// moved in before it was sent.
+    stand_at: Option<u32>,
+    /// Sent a load that it has not shown yet.
+    awaited: bool,
+}
+
+/// How long a load is in before a player not standing where it was sent back
+/// to is taken not to go back.
+const BACK_BY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The port a deck asks a player's portmap on: the privileged one, where
 /// rekordbox's is 50111. [OBS static, CDJ-2000NXS2 1.87] A deck picks by the
@@ -287,6 +321,9 @@ impl beacon::LibraryFacts for Facts {
     }
     fn device_settings(&self) -> rbl_prolink::DeviceSettings {
         self.source.device_settings()
+    }
+    fn track_loaded(&self, track: u32) {
+        self.source.track_loaded(track);
     }
 }
 
@@ -402,6 +439,8 @@ impl LinkExport {
             files,
             catalog,
             stem: parking_lot::Mutex::new(None),
+            offers: parking_lot::Mutex::default(),
+            loses_place: parking_lot::Mutex::default(),
         })
     }
 
@@ -626,6 +665,10 @@ impl LinkExport {
             .players()
             .into_iter()
             .find(|p| p.number == player_number);
+        // This is a load someone asks for: what was tried with the player
+        // before does not count, and it starts where a load starts.
+        let tried = self.offers.lock().remove(&player_number);
+        self.catalog.stand_anywhere(player_number);
         if let Some(player) = &player {
             if !self.files.is_mounted(player.address) {
                 return Err(std::io::Error::new(
@@ -634,10 +677,137 @@ impl LinkExport {
                 ));
             }
             if self.by_stem_player(player, track_id) {
-                return self.beacon.load_stem_track(player_number, track_id);
+                // A player does not load again what it holds from the same
+                // place. Holding this one off the stem player without its
+                // stems, it gets `rekordbox`'s, and the stems follow
+                // ([`LinkExport::hand_over_stems`]).
+                let bare = !player.playing
+                    && self.beacon.held().iter().any(|(number, held)| {
+                        *number == player_number
+                            && held.track == track_id
+                            && held.off_stem_player
+                            && tried.is_some_and(|offer| offer.load == held.load && !offer.has_them)
+                    });
+                if !bare {
+                    return self.beacon.load_stem_track(player_number, track_id);
+                }
             }
         }
         self.beacon.load_track(player_number, track_id)
+    }
+
+    /// Sends a player the track it holds once more, off the stem player's
+    /// USB, when the load it holds went without the track's stems: from
+    /// `rekordbox`, which no player takes stems for, or from the stem
+    /// player's USB before the stems were made. A player does not load again
+    /// what it holds from the same place, so one of the second kind is first
+    /// sent `rekordbox`'s, and gets the stems when it has that in.
+    ///
+    /// Only while nothing is being done with the track, and each way once: it
+    /// still stands where its load left it ([`beacon::Held::stands`]), or it
+    /// has been moved in and now rests ([`beacon::Held::rests`]). In that
+    /// second case the player is given a memory cue where it rests
+    /// ([`IndexCatalog::stand_at`]), which one with `AUTO CUE` on `MEMORY`
+    /// loads to; one that does not is only sent what it has not moved in from
+    /// then on. To be called every so often while the link is up; answers
+    /// with the players and tracks sent for their stems.
+    pub fn hand_over_stems(&self) -> Vec<(u8, u32)> {
+        let Some(bank) = self.stem.lock().as_ref().map(|side| side.bank.clone()) else { return Vec::new() };
+        if self.stem_player().is_none() {
+            return Vec::new();
+        }
+        let players = self.beacon.players();
+        let mut offers = self.offers.lock();
+        let mut loses_place = self.loses_place.lock();
+        loses_place.retain(|number| players.iter().any(|player| player.number == *number));
+        let now = std::time::Instant::now();
+        let mut sent = Vec::new();
+        for (number, held) in self.beacon.held() {
+            let Some(player) = players.iter().find(|player| player.number == number) else { continue };
+            let offer = offers.entry(number).or_default();
+            if offer.track != held.track {
+                *offer = Offer { track: held.track, ..Offer::default() };
+                self.catalog.stand_anywhere(number);
+            }
+            if offer.load != held.load {
+                offer.load = held.load;
+                // Off the stem player with the stems in the bank, it has them.
+                offer.has_them = held.off_stem_player && stem_bank_tracks(&bank).contains(&held.track);
+                // A load that is not one of ours starts where it starts.
+                if !std::mem::take(&mut offer.awaited) {
+                    offer.stand_at = None;
+                    self.catalog.stand_anywhere(number);
+                }
+            }
+            if offer.has_them {
+                if let Some(beat) = offer.stand_at.filter(|_| held.in_for(BACK_BY)) {
+                    let there = |at: Option<u32>| at.is_some_and(|at| at.abs_diff(beat) <= 1);
+                    if there(held.stood_at()) || there(held.beat) {
+                        tracing::debug!(
+                            player = number,
+                            beat,
+                            stands_at = ?held.beat,
+                            "the player went back to where its track stood",
+                        );
+                    } else {
+                        tracing::warn!(
+                            player = number,
+                            beat,
+                            stands_at = ?held.beat,
+                            "the player did not go back to where its track stood: AUTO CUE is not on MEMORY",
+                        );
+                        loses_place.insert(number);
+                    }
+                    offer.stand_at = None;
+                    self.catalog.stand_anywhere(number);
+                }
+                if held.has_settled() {
+                    // All done: a later load without them starts over.
+                    (offer.put_back, offer.sent) = (false, false);
+                }
+                continue;
+            }
+            let tried = if held.off_stem_player { offer.put_back } else { offer.sent };
+            if tried || !self.by_stem_player(player, held.track) {
+                continue;
+            }
+            let stand_at = if held.stands() {
+                offer.stand_at
+            } else if held.rests(now) && held.beat.is_some() && !loses_place.contains(&number) {
+                held.beat
+            } else {
+                continue;
+            };
+            // A load from rekordbox needs its export mounted.
+            if held.off_stem_player && !self.files.is_mounted(player.address) {
+                continue;
+            }
+            match stand_at {
+                Some(beat) if !self.catalog.stand_at(number, held.track, beat) => continue,
+                Some(beat) => tracing::debug!(player = number, beat, "a track is sent again, to stand where it did"),
+                None => self.catalog.stand_anywhere(number),
+            }
+            // What it holds off the stem player's USB it would not load from
+            // there again, so it gets rekordbox's first.
+            let loaded = if held.off_stem_player {
+                self.beacon.load_track(number, held.track)
+            } else {
+                self.beacon.load_stem_track(number, held.track)
+            };
+            match loaded {
+                Ok(()) => {
+                    (offer.stand_at, offer.awaited) = (stand_at, true);
+                    if held.off_stem_player {
+                        offer.put_back = true;
+                    } else {
+                        offer.sent = true;
+                        sent.push((number, held.track));
+                    }
+                }
+                Err(error) => tracing::warn!(player = number, %error, "a track could not be sent again with its stems"),
+            }
+        }
+        sent
     }
 
     /// Unbinds everything and waits for the threads. Every part stops on a

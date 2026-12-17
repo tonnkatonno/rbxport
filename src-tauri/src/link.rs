@@ -293,11 +293,21 @@ impl Source for StateSource {
     }
 
     /// A deck has played a track: if it has no stems, they are made, when a
-    /// deck that can use them is on the link ([`crate::stems::played`]).
+    /// deck that can use them is on the link ([`crate::stems::played`]). One
+    /// that was not heard being loaded is caught here.
     fn track_played(&self, track: u32) {
         let Some(state) = self.0.upgrade() else { return };
         if state.with_link(Session::has_stem_deck) == Some(true) {
             crate::stems::played(&state, Arc::clone(&self.1), track);
+        }
+    }
+
+    /// A deck has a track in: if it has no stems, they are made, when a deck
+    /// that can use them is on the link ([`crate::stems::loaded`]).
+    fn track_loaded(&self, track: u32) {
+        let Some(state) = self.0.upgrade() else { return };
+        if state.with_link(Session::has_stem_deck) == Some(true) {
+            crate::stems::loaded(&state, Arc::clone(&self.1), track);
         }
     }
 
@@ -558,6 +568,11 @@ impl Session {
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(REPORT_EVERY);
                     let Some(state) = weak.upgrade() else { return };
+                    // A deck that took a track without its stems, and has
+                    // not played it, is sent it again with them.
+                    for (player, track) in state.with_link(Session::hand_over_stems).unwrap_or_default() {
+                        tracing::info!(player, track, "a deck is sent its track again, with its stems");
+                    }
                     let Some(status) = state.link_status() else { return };
                     // The link went down — the interface lost its address,
                     // or no device number could be had: LINK goes off with
@@ -635,6 +650,11 @@ impl Session {
     /// Whether a player that takes stems is on the link.
     pub fn has_stem_deck(&self) -> bool {
         self.export.as_ref().is_some_and(LinkExport::has_stem_deck)
+    }
+
+    /// See [`LinkExport::hand_over_stems`].
+    pub fn hand_over_stems(&self) -> Vec<(u8, u32)> {
+        self.export.as_ref().map_or_else(Vec::new, LinkExport::hand_over_stems)
     }
 
     /// The interface this session runs on, when the stem player is not

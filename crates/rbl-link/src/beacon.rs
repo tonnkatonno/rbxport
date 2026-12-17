@@ -214,9 +214,76 @@ pub trait LibraryFacts: Send + Sync {
     fn device_settings(&self) -> rbl_prolink::DeviceSettings {
         rbl_prolink::DeviceSettings::default()
     }
-    /// A player has just loaded one of our tracks: once per load, not per
-    /// status packet.
+    /// A player has just got one of our tracks in: once per load, not per
+    /// status packet. Called with nothing of the beacon's locked.
     fn track_loaded(&self, _track: u32) {}
+}
+
+/// How long a load is in before the beat it stands at is taken as the one the
+/// load left it at.
+const SETTLED_AFTER: Duration = Duration::from_millis(600);
+
+/// How long a player is paused or cued at one beat, off air, before it is
+/// taken as at rest.
+const RESTING_AFTER: Duration = Duration::from_secs(5);
+
+/// A track of ours a player holds, as its status packets last said it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub track: u32,
+    /// Which load this is, of all seen on this link: the same track loaded
+    /// again is another load.
+    pub load: u64,
+    /// It came off the stem player's USB.
+    pub off_stem_player: bool,
+    /// The beat it stands at now; `None` for a track without a beat grid.
+    pub beat: Option<u32>,
+    /// Since when it has been paused or cued at that beat and off air.
+    resting_since: Option<Instant>,
+    /// The play state and the on-air flag last heard of it.
+    heard: Option<(PlayState, bool)>,
+    /// Seen being loaded, and not played, cued, searched or moved since.
+    untouched: bool,
+    /// Since when it has been in; `None` while the player is loading it.
+    ready_since: Option<Instant>,
+    /// It has been in for long enough to have settled.
+    settled: bool,
+    /// The beat it stood at then; `None` for a track without a beat grid.
+    stood_at: Option<u32>,
+}
+
+impl Held {
+    /// Whether the track has settled and still stands where its load left it,
+    /// so that loading it again takes nothing from whoever is at the deck. A
+    /// track already in when the player was first heard from never does:
+    /// what was done with it before is not known.
+    pub const fn stands(&self) -> bool {
+        self.untouched && self.settled
+    }
+
+    /// Whether it has been in long enough to have settled, whatever was done
+    /// with it since.
+    pub const fn has_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// The beat it stood at once settled.
+    pub const fn stood_at(&self) -> Option<u32> {
+        self.stood_at
+    }
+
+    /// Whether the player has had it in for `long`.
+    pub fn in_for(&self, long: Duration) -> bool {
+        self.ready_since.is_some_and(|since| since.elapsed() >= long)
+    }
+
+    /// Whether it has stood paused or cued at one beat for a while by `now`,
+    /// with the mixer not letting it out: whatever was done with it before,
+    /// nothing is being done with it now.
+    pub fn rests(&self, now: Instant) -> bool {
+        self.settled
+            && self.resting_since.is_some_and(|since| now.saturating_duration_since(since) >= RESTING_AFTER)
+    }
 }
 
 /// A player as its packets describe it.
@@ -268,6 +335,11 @@ struct Shared {
     assigned: Arc<AtomicU8>,
     /// Our second identity on the link, when the app asked for it.
     stem: Arc<StemPlayer>,
+    /// What each player heard from holds of ours. A player has no entry until
+    /// its first status, so what it held before is not taken for a load.
+    held: HashMap<u8, Option<Held>>,
+    /// The loads seen so far, on all players.
+    loads: u64,
 }
 
 impl Shared {
@@ -297,9 +369,89 @@ impl Shared {
         targets
     }
 
+    /// Takes in one status of player `number`: `ours` is the track of ours it
+    /// holds and whether that came off the stem player's USB, `on_air` what
+    /// the mixer says of it. Answers with the track when the player has just
+    /// got a load in.
+    fn follow_load(
+        &mut self,
+        number: u8,
+        ours: Option<(u32, bool)>,
+        play: PlayState,
+        beat: Option<u32>,
+        on_air: bool,
+        now: Instant,
+    ) -> Option<u32> {
+        let before = self.held.get(&number).copied();
+        let Some((track, off_stem_player)) = ours else {
+            self.held.insert(number, None);
+            return None;
+        };
+        let loading = play == PlayState::Loading;
+        let mut held = match before.flatten() {
+            // The same load, unless the player has begun loading once more.
+            Some(held)
+                if held.track == track
+                    && held.off_stem_player == off_stem_player
+                    && !(loading && held.ready_since.is_some()) =>
+            {
+                held
+            }
+            _ => {
+                self.loads += 1;
+                let untouched = before.is_some();
+                Held {
+                    track,
+                    load: self.loads,
+                    off_stem_player,
+                    beat,
+                    resting_since: None,
+                    heard: None,
+                    untouched,
+                    ready_since: None,
+                    settled: false,
+                    stood_at: None,
+                }
+            }
+        };
+        let got_in = !loading && held.ready_since.is_none();
+        if got_in {
+            held.ready_since = Some(now);
+        }
+        if on_air || !matches!(play, PlayState::Paused | PlayState::Cued) {
+            held.resting_since = None;
+        } else if held.resting_since.is_none() || held.beat != beat {
+            held.resting_since = Some(now);
+        }
+        held.beat = beat;
+        // What says why a track is, or is not, taken as at rest.
+        if held.heard != Some((play, on_air)) {
+            held.heard = Some((play, on_air));
+            tracing::debug!(player = number, track, ?play, on_air, ?beat, "what a player does with our track");
+        }
+        // Audio has been let out of the deck.
+        if matches!(play, PlayState::Playing | PlayState::Looping | PlayState::Cuing) {
+            held.untouched = false;
+        }
+        // Anything else than standing still counts once the load has settled:
+        // while it has not, it may be the deck's own doing.
+        if held.ready_since.is_some_and(|since| !loading && now.duration_since(since) >= SETTLED_AFTER) {
+            let still = matches!(play, PlayState::Paused | PlayState::Cued | PlayState::Empty);
+            if !still || (held.settled && held.stood_at != beat) {
+                held.untouched = false;
+            }
+            if !held.settled {
+                (held.settled, held.stood_at) = (true, beat);
+            }
+        }
+        self.held.insert(number, Some(held));
+        got_in.then_some(track)
+    }
+
     fn clear_members(&mut self) {
         self.peers = DeviceTable::new();
         self.players.clear();
+        self.held.clear();
         self.greeted.clear();
         self.to_greet.clear();
     }
@@ -312,6 +464,7 @@ impl Shared {
     fn remove_member(&mut self, number: u8) {
         let peer = self.peers.remove_number(number);
         let player = self.players.remove(&number);
+        self.held.remove(&number);
         for address in peer.map(|peer| peer.ip).into_iter().chain(player.map(|player| player.address)) {
             if !self.players.values().any(|player| player.address == address)
                 && !self.peers.peers().iter().any(|peer| peer.ip == address)
@@ -430,6 +583,8 @@ impl Shared {
             }
             alive
         });
+        let players = &self.players;
+        self.held.retain(|number, _| players.contains_key(number));
         for address in expired_addresses {
             let address_remains = self
                 .players
@@ -664,6 +819,14 @@ impl Beacon {
         let mut players: Vec<Player> = self.shared.lock().players.values().cloned().collect();
         players.sort_by_key(|p| p.number);
         players
+    }
+
+    /// The tracks of ours the players hold, by player number.
+    pub fn held(&self) -> Vec<(u8, Held)> {
+        let mut held: Vec<(u8, Held)> =
+            self.shared.lock().held.iter().filter_map(|(number, held)| held.map(|held| (*number, held))).collect();
+        held.sort_by_key(|(number, _)| *number);
+        held
     }
 
     /// Tells player `player_number` to load `track_id` from our library.
@@ -1576,6 +1739,8 @@ fn hear_player_status(
         track_device = state.track_device_id,
         track_slot = ?state.track_slot,
         play_state = ?state.play_state,
+        beat = ?state.beat,
+        on_air = state.is_on_air,
         master = state.is_master,
         bpm = ?state.track_bpm,
         pitch = state.effective_pitch,
@@ -1613,6 +1778,14 @@ fn hear_player_status(
     // keep-alive does. Read it from the peer table by number so a
     // mixer is shown as a mixer, not a player.
     let kind = peer_kind(&shared, state.device_id);
+    let got_in = shared.follow_load(
+        state.device_id,
+        from_us.then_some((state.track_id, stem != 0 && state.track_device_id == stem)),
+        state.play_state,
+        state.beat,
+        state.is_on_air,
+        Instant::now(),
+    );
     let player = shared.players.entry(state.device_id).or_insert_with(|| {
         let name = rbl_prolink::status_device_name(packet).unwrap_or_default();
         tracing::debug!(number = state.device_id, %name, address = %from.ip(), "player listed from its status");
@@ -1641,9 +1814,6 @@ fn hear_player_status(
             track_slot = ?state.track_slot,
             "player's loaded track of ours changed"
         );
-        if let Some(track) = loaded {
-            facts.track_loaded(track);
-        }
     }
     if player.playing != playing {
         tracing::debug!(number = player.number, playing, play_state = ?state.play_state, "player play state changed");
@@ -1663,6 +1833,10 @@ fn hear_player_status(
     player.cued = cued;
     player.bpm_x100 = tempo_x100(state.track_bpm, state.effective_pitch);
     player.last_seen = Instant::now();
+    drop(shared);
+    if let Some(track) = got_in {
+        facts.track_loaded(track);
+    }
 }
 
 /// The status packet to broadcast now. When we are master we say so, at our
@@ -3154,6 +3328,94 @@ mod all_in_one_tests {
         shared.lock().stem.number.store(0, Ordering::Relaxed);
         hear_player_status(&status, from, &socket, &config(), &shared, &facts, 17);
         assert_eq!(shared.lock().players[&1].loaded, None);
+    }
+
+    /// A status of player 2 holding track 7 from rekordbox, `ms` in: the
+    /// track when the player just got the load in.
+    fn follow(shared: &mut Shared, play: PlayState, beat: u32, start: Instant, ms: u64) -> Option<u32> {
+        shared.follow_load(2, Some((7, false)), play, Some(beat), false, start + Duration::from_millis(ms))
+    }
+
+    fn held(shared: &Shared) -> Held {
+        shared.held[&2].unwrap()
+    }
+
+    #[test]
+    fn a_load_stands_until_the_deck_lets_audio_out() {
+        let (mut shared, start) = (Shared::default(), Instant::now());
+        shared.follow_load(2, None, PlayState::Paused, None, false, start);
+        assert_eq!(follow(&mut shared, PlayState::Loading, 1, start, 200), None);
+        assert_eq!(follow(&mut shared, PlayState::Cued, 1, start, 400), Some(7));
+        assert_eq!(follow(&mut shared, PlayState::Cued, 1, start, 600), None, "told once");
+        assert!(!held(&shared).stands(), "not settled yet");
+        follow(&mut shared, PlayState::Cued, 1, start, 1100);
+        assert!(held(&shared).stands());
+        follow(&mut shared, PlayState::Playing, 2, start, 1300);
+        follow(&mut shared, PlayState::Cued, 1, start, 1500);
+        assert!(!held(&shared).stands(), "played, whatever it does next");
+
+        // The same track loaded again is another load, which stands.
+        let first = held(&shared).load;
+        assert_eq!(follow(&mut shared, PlayState::Loading, 1, start, 1700), None);
+        assert_eq!(follow(&mut shared, PlayState::Paused, 1, start, 1900), Some(7));
+        follow(&mut shared, PlayState::Paused, 1, start, 2600);
+        assert_ne!(held(&shared).load, first);
+        assert!(held(&shared).stands());
+        // And so is it off the stem player's USB, seen loading or not.
+        let again = held(&shared).load;
+        let moved =
+            shared.follow_load(2, Some((7, true)), PlayState::Cued, Some(1), false, start + Duration::from_secs(3));
+        assert_eq!(moved, Some(7));
+        assert_ne!(held(&shared).load, again);
+        assert!(held(&shared).off_stem_player);
+    }
+
+    #[test]
+    fn a_load_cued_up_by_hand_is_left_where_it_is() {
+        for (play, beat) in [(PlayState::Cued, 9), (PlayState::Cuing, 1), (PlayState::Searching, 1)] {
+            let (mut shared, start) = (Shared::default(), Instant::now());
+            shared.follow_load(2, None, PlayState::Paused, None, false, start);
+            follow(&mut shared, PlayState::Cued, 1, start, 200);
+            follow(&mut shared, PlayState::Cued, 1, start, 900);
+            assert!(held(&shared).stands());
+            follow(&mut shared, play, beat, start, 1100);
+            assert!(!held(&shared).stands(), "{play:?} at beat {beat}");
+        }
+    }
+
+    #[test]
+    fn a_deck_left_alone_at_a_beat_comes_to_rest() {
+        let (mut shared, start) = (Shared::default(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        shared.follow_load(2, None, PlayState::Paused, None, false, start);
+        follow(&mut shared, PlayState::Cued, 1, start, 200);
+        follow(&mut shared, PlayState::Cued, 1, start, 900);
+        follow(&mut shared, PlayState::Playing, 2, start, 1000);
+        follow(&mut shared, PlayState::Paused, 40, start, 2000);
+        assert!(!held(&shared).rests(at(6900)));
+        assert!(held(&shared).rests(at(7000)));
+        assert_eq!(held(&shared).beat, Some(40));
+        // Moved to another beat, or searched through, it starts again.
+        follow(&mut shared, PlayState::Paused, 41, start, 7100);
+        assert!(!held(&shared).rests(at(12000)));
+        follow(&mut shared, PlayState::Searching, 41, start, 12100);
+        assert!(!held(&shared).rests(at(30000)));
+        // With the mixer letting it out it never rests.
+        shared.follow_load(2, Some((7, false)), PlayState::Cued, Some(41), true, at(13000));
+        assert!(!held(&shared).rests(at(60000)));
+        follow(&mut shared, PlayState::Cued, 41, start, 14000);
+        assert!(held(&shared).rests(at(19000)));
+    }
+
+    #[test]
+    fn a_track_in_the_deck_when_it_is_first_heard_never_stands() {
+        let (mut shared, start) = (Shared::default(), Instant::now());
+        assert_eq!(follow(&mut shared, PlayState::Paused, 40, start, 0), Some(7));
+        follow(&mut shared, PlayState::Paused, 40, start, 900);
+        assert!(!held(&shared).stands());
+        // A player gone from the link is heard afresh.
+        shared.remove_member(2);
+        assert!(shared.held.is_empty());
     }
 
     #[test]

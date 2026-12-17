@@ -534,6 +534,11 @@ pub trait Catalog: Send + Sync {
     /// A track's analysis blob, in the layout the reply carries.
     fn analysis(&self, track: u32, what: &Analysis) -> Option<Vec<u8>>;
 
+    /// A track's extended cue list as `player` is to have it.
+    fn extended_cues(&self, _player: u8, track: u32) -> Option<Vec<u8>> {
+        self.analysis(track, &Analysis::ExtendedCueList)
+    }
+
     /// Hot Cue Banks below `parent`; `None` is the root.
     fn hot_cue_banks(&self, _parent: Option<u32>) -> Vec<HotCueBank> {
         Vec::new()

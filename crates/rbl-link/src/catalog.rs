@@ -11,9 +11,10 @@
 //! 0 means "none" in an album row. Artwork is asked for by the track's or
 //! album's id, the one a track row's artwork field carries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rbl_anlz::Anlz;
@@ -114,6 +115,9 @@ pub trait Source: Send + Sync {
     /// once it has played for a while. Called for every one it tells, whether
     /// or not the library could take the entry.
     fn track_played(&self, _track: u32) {}
+    /// A player has got one of the tracks in: once per load, from whichever
+    /// source of ours it took it.
+    fn track_loaded(&self, _track: u32) {}
 }
 
 /// Artwork larger than this is not sent: the protocol carries it whole in
@@ -135,6 +139,8 @@ const SMALL_ARTWORK_SUFFIX: &str = "_s";
 /// row it draws; this many parsed analysis files stay in memory so each is
 /// read once per track, not once per blob.
 const ANALYSIS_CACHE: usize = 32;
+/// How long a cue put in for a player to stand at is given to it.
+const STAND_AT_FOR: Duration = Duration::from_secs(60);
 /// Complete menus are small (mostly track ids) and shared by every player.
 const QUERY_CACHE: usize = 24;
 /// Artwork is disk-bound and can be comparatively large, so bound it by bytes.
@@ -250,6 +256,16 @@ pub struct IndexCatalog {
     browse: Mutex<BrowseCache>,
     /// Held across the write, so two players' first plays make one session.
     link_history: Mutex<LinkHistory>,
+    /// Where players are to stand when they load a track again, by player
+    /// number: see [`IndexCatalog::stand_at`].
+    stand_at: Mutex<HashMap<u8, StandAt>>,
+}
+
+#[derive(Clone, Copy)]
+struct StandAt {
+    track: u32,
+    at_ms: u32,
+    since: Instant,
 }
 
 impl IndexCatalog {
@@ -261,7 +277,31 @@ impl IndexCatalog {
             analysis: Mutex::new(Vec::with_capacity(ANALYSIS_CACHE)),
             browse: Mutex::new(BrowseCache::default()),
             link_history: Mutex::new(LinkHistory::default()),
+            stand_at: Mutex::default(),
         }
+    }
+
+    /// Has `player` given a memory cue at `beat` of `track` the next time it
+    /// loads it, with the track's own memory cues before that one left out:
+    /// a player whose `AUTO CUE` level is `MEMORY` then stands there. `false`
+    /// for a track without a beat grid, which has no such place.
+    pub fn stand_at(&self, player: u8, track: u32, beat: u32) -> bool {
+        let at_ms = || {
+            let library = self.source.library()?;
+            let parsed = self.parsed(&library, Self::row_of(&library, track)?)?;
+            let dat = parsed.dat.as_ref()?;
+            let beats = dat.beat_grid()?;
+            let at = usize::try_from(beat.saturating_sub(1)).ok()?.min(beats.len().checked_sub(1)?);
+            Some(beats.get(at)?.time_ms.saturating_add_signed(i32::from(dat.grid_offset().unwrap_or(0))))
+        };
+        let Some(at_ms) = at_ms() else { return false };
+        self.stand_at.lock().insert(player, StandAt { track, at_ms, since: Instant::now() });
+        true
+    }
+
+    /// Gives `player` the track's cues as they are again.
+    pub fn stand_anywhere(&self, player: u8) {
+        self.stand_at.lock().remove(&player);
     }
 
     /// Copies every played mark this session sets or clears into `colour`,
@@ -1481,6 +1521,31 @@ impl Catalog for IndexCatalog {
                 }
             }
         }
+    }
+
+    fn extended_cues(&self, player: u8, track: u32) -> Option<Vec<u8>> {
+        let stand_at = self
+            .stand_at
+            .lock()
+            .get(&player)
+            .copied()
+            .filter(|at| at.track == track && at.since.elapsed() < STAND_AT_FOR);
+        let Some(StandAt { at_ms, .. }) = stand_at else {
+            return self.analysis(track, &Wanted::ExtendedCueList);
+        };
+        let library = self.source.library()?;
+        let row = Self::row_of(&library, track)?;
+        let cues: Vec<ExtendedCue> = std::iter::once(ExtendedCue { position_ms: at_ms, ..ExtendedCue::default() })
+            .chain(
+                library
+                    .cues_of(row)
+                    .iter()
+                    .map(ExtendedCue::from)
+                    // An earlier memory cue would be stood at instead.
+                    .filter(|cue| cue.hot_slot != 0 || cue.position_ms > at_ms),
+            )
+            .collect();
+        Some(blobs::extended_cues_blob(&cues).0)
     }
 
     fn hot_cue_banks(&self, parent: Option<u32>) -> Vec<HotCueBank> {

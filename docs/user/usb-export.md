@@ -194,18 +194,30 @@ With LINK on, a track that has stems takes them along to a modded player:
 
 - Drop it on a deck in rbxport. The deck says **STEMS** once it is ready for
   them, some ten seconds after LINK came on.
-- Or load it on the player: open **LINK** and choose the USB of player 4,
-  `RBXPORT`. It is this computer too, with the same library. Tracks loaded from
-  `rekordbox` come without stems.
+- Or load it on the player, from `rekordbox` as usual. A moment later the
+  player loads it again, with its stems, from the USB of player 4, `RBXPORT`,
+  which is this computer too, with the same library. A track that is playing
+  is left alone. A track you took from the `RBXPORT` USB before its stems were
+  ready loads twice, first from `rekordbox`.
+- A track you have started, cued or searched is loaded again once it has stood
+  still for five seconds and is not on air on the mixer, and returns to the
+  beat it stood on. For that, set **AUTO CUE LEVEL** to **MEMORY** on the
+  player (hold **MENU/UTILITY**) with auto cue on: the track comes back with a
+  memory cue at that place. With another setting the player starts it from the
+  beginning the first time, and from then on a track you have moved in stays as
+  it is. **PLAY** does nothing during the second or two the player is loading.
 
 It takes player number 4, or the next one down that no deck uses.
 
-A track a deck has played, and that has no stems, gets them on its own, when a
-modded player is on the network: the status bar says "Making stems for …" and
-then that its next load has them. They are made a track at a time with what the
-processor has to spare, go to LINK and not to a USB, and **Generate Stems** and
-**Remove Stems** come first. A track whose stems you took off with **Remove
-Stems** is left without. `RBXPORT_AUTO_STEMS=0` turns it off.
+A track without stems gets them on its own as soon as you load it, on a player
+or in rbxport's own, while a modded player is on the network: the status bar
+says "Making stems for …" and then "Stems ready". A player that still holds the
+track and has not started it loads it again with them; a track that is already
+playing has them the next time it is loaded. They are made a track at a time,
+the one loaded last first, with what the processor has to spare, go to LINK and
+not to a USB, and **Generate Stems** and **Remove Stems** come first. A track
+whose stems you took off with **Remove Stems** is left without.
+`RBXPORT_AUTO_STEMS=0` turns it off.
 
 Linux needs one command first, once. Without it LINK works as before, and the
 status bar says what is missing:

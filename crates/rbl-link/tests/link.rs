@@ -446,6 +446,34 @@ fn until(what: &str, ready: impl Fn() -> bool) {
     }
 }
 
+/// A deck's status: the track it holds, whose it is, and what it is doing.
+#[cfg(target_os = "linux")]
+fn deck_status(device: u8, slot: u8, track: u32, play: u8) -> Vec<u8> {
+    let mut packet = include_bytes!("fixtures/cdj-status-playing-ours.bin").to_vec();
+    (packet[0x21], packet[0x24]) = (Deck::NUMBER, Deck::NUMBER);
+    (packet[0x28], packet[0x29], packet[0x7b]) = (device, slot, play);
+    packet[0x2c..0x30].copy_from_slice(&track.to_be_bytes());
+    packet
+}
+
+/// Where the memory cues are in the cue list `db` gives for `track`, in the
+/// order it gives them.
+#[cfg(target_os = "linux")]
+fn memory_cues(db: &mut Database, track: u32) -> Vec<u32> {
+    let reply = db.request(kind::EXTENDED_CUES, numbers(&[CTX, track, 0])).unwrap();
+    let Argument::Blob(entries) = &reply[0].arguments[3] else { panic!("{reply:?}") };
+    let word = |at: usize| u32::from_le_bytes(entries[at..at + 4].try_into().unwrap());
+    let (mut at, mut positions) = (0, Vec::new());
+    while at < entries.len() {
+        // An entry: its length, its hot cue slot, and at 12 its position.
+        if entries[at + 4] == 0 {
+            positions.push(word(at + 12));
+        }
+        at += word(at) as usize;
+    }
+    positions
+}
+
 /// What a deck asks before it uses a player's USB.
 #[cfg(target_os = "linux")]
 fn media_query(device: u8, slot: u8) -> Vec<u8> {
@@ -528,6 +556,125 @@ fn a_track_with_stems_is_loaded_off_the_stem_player_and_the_rest_from_rekordbox(
     assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track));
     link.load_track(Deck::NUMBER, track + 1).unwrap();
     assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 1), "a track without stems");
+
+    // What the deck takes from rekordbox by its own browsing has no stems:
+    // once it stands, it is sent again off the stem player.
+    let (cued, loading, playing) = (0x06, 0x02, 0x03);
+    let says = |device: u8, slot: u8, id: u32, play: u8| {
+        for _ in 0..10 {
+            let to = (std::net::Ipv4Addr::LOCALHOST, link.beacon_ports().1);
+            deck.socket.send_to(&deck_status(device, slot, id, play), to).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    says(0, 0, 0, 0);
+    assert!(link.hand_over_stems().is_empty(), "nothing loaded");
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, cued);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track));
+    assert!(link.hand_over_stems().is_empty(), "once");
+    // A deck that could not take it that way, and has rekordbox's once more.
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, loading);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, cued);
+    assert!(link.hand_over_stems().is_empty(), "not for ever");
+    says(4, SLOT_USB, track, cued);
+    assert!(link.hand_over_stems().is_empty(), "it has them");
+    // One the deck has played is left as it is.
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, loading);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, playing);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, cued);
+    assert!(link.hand_over_stems().is_empty(), "it has been played");
+    // And so is one without stems, until they are made.
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 1, cued);
+    assert!(link.hand_over_stems().is_empty());
+    let two = format!(r#"{{"keyed_by":"rbxport-library","tracks":{{"{track}":{{}},"{}":{{}}}}}}"#, track + 1);
+    fs::write(served._dir.path().join("link-stems/CDJMODS/index.json"), &two).unwrap();
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track + 1)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 1));
+
+    // One the deck took off the stem player's USB before its stems were made:
+    // it would not load it from there again, so it is given rekordbox's first,
+    // and the stems once it has that in.
+    let index_file = served._dir.path().join("link-stems/CDJMODS/index.json");
+    fs::write(&index_file, &index).unwrap();
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 2, cued);
+    assert!(link.hand_over_stems().is_empty());
+    says(4, SLOT_USB, track + 1, cued);
+    assert!(link.hand_over_stems().is_empty(), "no stems yet");
+    fs::write(&index_file, &two).unwrap();
+    assert!(link.hand_over_stems().is_empty());
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 1));
+    assert!(link.hand_over_stems().is_empty(), "once");
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 1, cued);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track + 1)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 1));
+    says(4, SLOT_USB, track + 1, cued);
+    assert!(link.hand_over_stems().is_empty(), "it has them");
+
+    // Dropped on the deck again, such a track goes the same way: here the deck
+    // has played it, so it was left alone until asked for.
+    fs::write(&index_file, &index).unwrap();
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 2, cued);
+    assert!(link.hand_over_stems().is_empty());
+    says(4, SLOT_USB, track + 1, cued);
+    assert!(link.hand_over_stems().is_empty());
+    says(4, SLOT_USB, track + 1, playing);
+    says(4, SLOT_USB, track + 1, cued);
+    fs::write(&index_file, &two).unwrap();
+    assert!(link.hand_over_stems().is_empty(), "it has been played");
+    link.load_track(Deck::NUMBER, track + 1).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 1));
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 1, cued);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track + 1)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 1));
+    fs::write(&index_file, &index).unwrap();
+
+    // One the deck has been moved in is sent once it rests, and is to stand
+    // where it did: the stem player's database gives the deck a memory cue at
+    // that beat, which it loads to with AUTO CUE on MEMORY.
+    let paused = 0x05;
+    let stands = |device: u8, slot: u8, play: u8, beat: u32, for_ms: u64| {
+        let to = (std::net::Ipv4Addr::LOCALHOST, link.beacon_ports().1);
+        let mut packet = deck_status(device, slot, track, play);
+        packet[0xa0..0xa4].copy_from_slice(&beat.to_be_bytes());
+        for _ in 0..for_ms / 100 {
+            deck.socket.send_to(&packet, to).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let beat_nine = rbl_anlz::parse(DAT).unwrap().beat_grid().unwrap()[8].time_ms;
+    let port = database_port(stem.query).unwrap();
+    let mut stem_db = Database::connect((STEM_AT, port).into(), Deck::NUMBER).unwrap();
+    let own = memory_cues(&mut stem_db, track);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, loading);
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, cued, 1, 1000);
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, paused, 9, 1000);
+    assert!(link.hand_over_stems().is_empty(), "the place is still being looked for");
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, paused, 9, 4500);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track));
+    let mut expected = vec![beat_nine];
+    expected.extend(own.iter().copied().filter(|at| *at > beat_nine));
+    assert_eq!(memory_cues(&mut stem_db, track), expected);
+    stands(4, SLOT_USB, loading, 9, 200);
+    stands(4, SLOT_USB, cued, 9, 3300);
+    assert!(link.hand_over_stems().is_empty());
+    assert_eq!(memory_cues(&mut stem_db, track), own, "the track's own again, once it is in");
+
+    // A deck whose AUTO CUE is not on MEMORY starts at the beginning instead:
+    // from then on it is left alone when it has been moved in.
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, loading);
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, cued, 1, 1000);
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, paused, 9, 5500);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track));
+    stands(4, SLOT_USB, loading, 1, 200);
+    stands(4, SLOT_USB, cued, 1, 3300);
+    assert!(link.hand_over_stems().is_empty());
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track, loading);
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, cued, 1, 1000);
+    stands(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, paused, 9, 5500);
+    assert!(link.hand_over_stems().is_empty(), "this deck does not go back");
 
     // The deck asks the stem player's own database, which names the track
     // by its place on the USB; there the audio is, and the stems beside it.

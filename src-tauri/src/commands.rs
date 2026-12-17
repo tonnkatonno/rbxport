@@ -2698,6 +2698,16 @@ pub async fn deck_load<R: tauri::Runtime>(
     // The engine's own thread does the opening; this only hands it the path.
     engine.load_as(which, &path, load_id);
     player.loaded_tracks.lock().insert(which, track.clone());
+    // Its stems are made while it is looked at here, for the decks on LINK.
+    if let Ok(id) = track.parse::<u32>() {
+        if state.with_link(crate::link::Session::has_stem_deck) == Some(true) {
+            let emitter = app.clone();
+            let events: crate::link::LibraryEvents = Arc::new(move |event, payload| {
+                let _ = tauri::Emitter::emit(&emitter, event, payload);
+            });
+            crate::stems::loaded(state.inner(), events, id);
+        }
+    }
     // And the grid, for the metronome. Read off the async thread: it is a
     // file, and the deck is loading on its own thread anyway.
     let dat = analysis_dat(&state, &track)?;

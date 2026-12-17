@@ -1,18 +1,20 @@
-//! Stems that make themselves: a deck has played a track that has none.
+//! Stems that make themselves: a track without them is loaded on a deck.
 //!
 //! A modded player takes a track's stems only when the track comes from the
 //! stem player's USB, which holds the tracks that have them
-//! (docs/reference/stems.md). A track that was played without them has them
-//! at its next load if they are made in between, and this makes them. A
-//! player tells it has played a track once it has played for a while
-//! (`rbl_link::Source::track_played`); the stem maker then separates it and
-//! it goes into the stem bank for LINK.
+//! (docs/reference/stems.md). This makes them for a track as soon as a deck
+//! or a player of the application has it in (`rbl_link::Source::track_loaded`,
+//! `deck_load`), and for one a deck tells it has played
+//! (`rbl_link::Source::track_played`): the stem maker separates it and it goes
+//! into the stem bank for LINK. A deck that still holds it and has not played
+//! it is then sent it again (`rbl_link::LinkExport::hand_over_stems`); any
+//! other takes the stems at its next load.
 //!
-//! One track at a time, at the back of the queue for the processor, and
-//! never while a run someone asked for is going: the set that is playing
-//! comes first, and Generate Stems after it. The stems go to the stem bank
-//! and to no stick ([`Own`](super::Own)), and a track whose stems someone took
-//! off is let be. `RBXPORT_AUTO_STEMS=0` turns it off.
+//! One track at a time, the last one loaded first, and never while a run
+//! someone asked for is going: the set that is playing comes first, and
+//! Generate Stems after it. The stems go to the stem bank and to no stick
+//! ([`Own`](super::Own)), and a track whose stems someone took off is let be.
+//! `RBXPORT_AUTO_STEMS=0` turns it off.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::Path;
@@ -39,11 +41,11 @@ const WAIT_AT_MOST: Duration = Duration::from_secs(3 * 60 * 60);
 const TURNS: u32 = 4;
 
 struct Queue {
-    /// Played, and not looked at yet.
+    /// Loaded or played, and not looked at yet.
     waiting: VecDeque<u32>,
     /// Tracks whose stems were started in this run of the application, so a
     /// track that has them, or cannot have them, is not looked at at every
-    /// play. One that failed for another reason is not in it: its next play
+    /// load. One that failed for another reason is not in it: its next load
     /// tries again.
     started: BTreeSet<u32>,
     /// A thread is going through `waiting`.
@@ -56,19 +58,31 @@ fn switched_off() -> bool {
     std::env::var(ENV).is_ok_and(|value| matches!(value.trim(), "0" | "off" | "false" | "no"))
 }
 
-/// A deck has played `track`. When it has no stems they are made, a track at
-/// a time on a thread of its own; this only puts the track in the queue, as
-/// the player's request it comes from has no time to lose.
+/// A deck, or a player of the application, has `track` in. When it has no
+/// stems they are made, before those of any track asked for earlier: this is
+/// the one about to be heard.
+pub fn loaded(state: &Arc<AppState>, events: LibraryEvents, track: u32) {
+    ask(state, events, track, true);
+}
+
+/// A deck has played `track`. When it has no stems they are made.
 pub fn played(state: &Arc<AppState>, events: LibraryEvents, track: u32) {
+    ask(state, events, track, false);
+}
+
+/// Puts the track in the queue, at its front or its back, for a thread that
+/// takes a track at a time. It does nothing more, as the player's request or
+/// status this comes from has no time to lose.
+fn ask(state: &Arc<AppState>, events: LibraryEvents, track: u32, first: bool) {
     if switched_off() {
         return;
     }
     {
         let mut queue = QUEUE.lock();
-        if queue.started.contains(&track) || queue.waiting.contains(&track) {
+        if queue.started.contains(&track) {
             return;
         }
-        queue.waiting.push_back(track);
+        line_up(&mut queue.waiting, track, first);
         if std::mem::replace(&mut queue.working, true) {
             return;
         }
@@ -78,6 +92,20 @@ pub fn played(state: &Arc<AppState>, events: LibraryEvents, track: u32) {
     if let Err(error) = thread {
         tracing::warn!(%error, "stems that make themselves could not start");
         QUEUE.lock().working = false;
+    }
+}
+
+/// Takes `track` into `waiting`: a `first` one ahead of all, wherever it was,
+/// any other at the back unless it waits already.
+fn line_up(waiting: &mut VecDeque<u32>, track: u32, first: bool) {
+    let at = waiting.iter().position(|id| *id == track);
+    if first {
+        if let Some(at) = at {
+            waiting.remove(at);
+        }
+        waiting.push_front(track);
+    } else if at.is_none() {
+        waiting.push_back(track);
     }
 }
 
@@ -134,28 +162,28 @@ fn make(state: &AppState, events: &LibraryEvents, number: u32) {
     let extras = state.read_db(|db| rbl_db::export_info::track_extras(db.connection(), &[id.to_string()])).ok();
     let alternates = extras.as_ref().and_then(|extras| extras.get(&id.to_string())).map_or(&[][..], |extra| &extra.alternate_paths[..]);
     let file = source_audio(index.folder_path.get(row), alternates);
-    // A file that is not there now: its disk may be away. The next play asks again.
+    // A file that is not there now: its disk may be away. The next load asks again.
     if !file.is_absolute() || !file.is_file() {
-        tracing::debug!(track = id, %title, "a played track's file is not there; no stems made");
+        tracing::debug!(track = id, %title, "a loaded track's file is not there; no stems made");
         return;
     }
     if !QUEUE.lock().started.insert(number) {
         return;
     }
-    tracing::info!(track = id, %title, "a deck played a track that has no stems; making them");
+    tracing::info!(track = id, %title, "a track without stems was loaded or played; making them");
     for _ in 0..TURNS {
         let Some(running) = wait_for_turn() else { break };
         tell(events, &format!("Making stems for \"{title}\""), false);
         match turn(state, &program, library, id, &file, &running) {
             Turn::Made => {
-                tracing::info!(track = id, %title, "stems made for a track a deck played");
-                tell(events, &format!("Stems ready for \"{title}\": its next load has them"), false);
+                tracing::info!(track = id, %title, "stems made for a loaded or played track");
+                tell(events, &format!("Stems ready for \"{title}\""), false);
                 return;
             }
             Turn::Left(why, trouble) => {
-                tracing::info!(track = id, %title, %why, "no stems for a track a deck played");
+                tracing::info!(track = id, %title, %why, "no stems for a loaded or played track");
                 if trouble {
-                    // What was wrong may be mended by its next play. A track that
+                    // What was wrong may be mended by its next load. A track that
                     // cannot have stems is not asked again, as nothing changes that.
                     QUEUE.lock().started.remove(&number);
                 }
@@ -170,7 +198,7 @@ fn make(state: &AppState, events: &LibraryEvents, number: u32) {
             }
         }
     }
-    // Not made this time; its next play asks again.
+    // Not made this time; its next load asks again.
     QUEUE.lock().started.remove(&number);
 }
 
@@ -250,7 +278,16 @@ fn tell(events: &LibraryEvents, text: &str, failed: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::explain;
+    use super::{explain, line_up};
+
+    #[test]
+    fn the_track_loaded_last_is_made_first_and_waits_once() {
+        let mut waiting = std::collections::VecDeque::new();
+        for (track, first) in [(1, false), (2, false), (1, false), (3, true), (2, true)] {
+            line_up(&mut waiting, track, first);
+        }
+        assert_eq!(waiting, [2, 3, 1]);
+    }
 
     #[test]
     fn a_track_that_cannot_have_stems_is_not_trouble() {
