@@ -201,6 +201,9 @@ impl Source for StateSource {
     fn key_order(&self) -> rbl_link::KeyOrder {
         self.3
     }
+    fn newest_first(&self, playlist: u64) -> bool {
+        self.0.upgrade().is_some_and(|state| state.newest_first.lock().contains(playlist))
+    }
     fn root_categories(&self) -> Vec<rbl_link::RootCategory> {
         let Some(state) = self.0.upgrade() else {
             return rbl_link::RootCategory::defaults();

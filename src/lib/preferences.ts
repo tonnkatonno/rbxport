@@ -245,6 +245,14 @@ export interface DjSystemPreferences {
    * tree; the id is only good for the library it was chosen in.
    */
   playerTagPlaylist: string | null;
+  /**
+   * The intelligent playlists listed newest first, by id: an intelligent
+   * playlist's rule says which tracks are in, never in which order, so
+   * these are listed by the day their tracks were added, the newest on top.
+   * Made from the tree's Create Newest Tracks Playlist; the ids are only
+   * good for the library they were made in.
+   */
+  newestFirstPlaylists: string[];
 }
 
 export const UPDATE_FREQUENCIES = ["start", "daily", "weekly"] as const;
@@ -428,6 +436,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     autoJoinLink: false,
     linkKeySort: "musical",
     playerTagPlaylist: null,
+    newestFirstPlaylists: [],
   },
   usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
   advanced: {
@@ -614,6 +623,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       linkKeySort: oneOf(dj.linkKeySort, ["alphabetical", "musical"] as const, d.djSystem.linkKeySort),
       linkInterface: typeof dj.linkInterface === "string" && dj.linkInterface !== "" ? dj.linkInterface : null,
       playerTagPlaylist: typeof dj.playerTagPlaylist === "string" && dj.playerTagPlaylist !== "" ? dj.playerTagPlaylist : null,
+      newestFirstPlaylists: [...new Set(strings(dj.newestFirstPlaylists))],
     },
     advanced: {
       relocateFolders: strings(advanced.relocateFolders),

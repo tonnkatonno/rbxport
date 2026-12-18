@@ -3,8 +3,9 @@
 #![allow(clippy::pedantic, clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use rbl_index::cache::{decode, encode, Fingerprint};
-use rbl_index::testing::{add_playlist, library_from, set_my_tags, TestTrack};
-use rbl_index::{BpmFilter, SortColumn, TagCategory, TrackFilter, TrackSource, ViewSpec};
+use rbl_index::smart::my_tag_key;
+use rbl_index::testing::{add_playlist, library_from, set_my_tags, set_track_my_tags, TestTrack};
+use rbl_index::{BpmFilter, SortColumn, TagCategory, TagFilter, TagPick, TrackFilter, TrackSource, ViewSpec};
 
 fn track(id: u64, bpm: u32, key: &'static str, rating: u8, color: u8) -> TestTrack {
     TestTrack { id, title: "t", artist: "a", bpm_x100: bpm, key, rating, color, ..TestTrack::default() }
@@ -123,6 +124,7 @@ fn ticked_columns_combine_with_and() {
         keys: Some(lib.key_ids_named(&["A".to_owned()])),
         ratings: Some(vec![3]),
         colors: Some(vec![2]),
+        tags: None,
     };
     assert_eq!(ids(&lib, filter), [4]);
 }
@@ -177,6 +179,129 @@ fn the_value_lists_follow_the_source_and_query() {
     assert_eq!(bpms, [126, 140]);
     let keys: Vec<&str> = values.keys.iter().map(|c| c.value.as_str()).collect();
     assert_eq!(keys, ["Abm", "F#"]);
+}
+
+/// The sample, with My Tags 100 (A), 200 (B) and 300 (C) on its tracks:
+/// 1 has A and B, 2 has A, 3 has B, 4 has none, 5 has all three, 6 has C.
+fn tagged() -> rbl_index::Library {
+    let mut lib = library_from(&sample());
+    let has = |row: u32, tag: &str| (row, my_tag_key(tag));
+    set_track_my_tags(
+        &mut lib,
+        vec![
+            has(0, "100"), has(0, "200"),
+            has(1, "100"),
+            has(2, "200"),
+            has(4, "100"), has(4, "200"), has(4, "300"),
+            has(5, "300"),
+        ],
+    );
+    lib
+}
+
+fn pick(tag: &str) -> TagPick {
+    TagPick { key: my_tag_key(tag), not: false }
+}
+
+fn not(tag: &str) -> TagPick {
+    TagPick { key: my_tag_key(tag), not: true }
+}
+
+fn tags(any: bool, picks: &[TagPick]) -> TrackFilter {
+    TrackFilter { tags: Some(vec![TagFilter { any, picks: picks.to_vec() }]), ..TrackFilter::default() }
+}
+
+#[test]
+fn an_and_column_needs_every_pick_and_an_or_column_any() {
+    let lib = tagged();
+    assert_eq!(ids(&lib, tags(false, &[pick("100")])), [1, 2, 5]);
+    assert_eq!(ids(&lib, tags(false, &[pick("100"), pick("200")])), [1, 5]);
+    assert_eq!(ids(&lib, tags(true, &[pick("100"), pick("200")])), [1, 2, 3, 5]);
+    assert_eq!(ids(&lib, tags(true, &[pick("100"), pick("300")])), [1, 2, 5, 6]);
+}
+
+#[test]
+fn a_negated_pick_keeps_the_tracks_without_the_tag() {
+    let lib = tagged();
+    // `!A` is every track that is not A, the untagged one included, and it
+    // is the same under either switch.
+    assert_eq!(ids(&lib, tags(false, &[not("100")])), [3, 4, 6]);
+    assert_eq!(ids(&lib, tags(true, &[not("100")])), [3, 4, 6]);
+}
+
+#[test]
+fn negated_picks_combine_with_the_switch_like_any_other() {
+    let lib = tagged();
+    // AND: B and not A.
+    assert_eq!(ids(&lib, tags(false, &[pick("200"), not("100")])), [3]);
+    // AND: neither A nor B.
+    assert_eq!(ids(&lib, tags(false, &[not("100"), not("200")])), [4, 6]);
+    // OR: A, or not B.
+    assert_eq!(ids(&lib, tags(true, &[pick("100"), not("200")])), [1, 2, 4, 5, 6]);
+    // OR: not A, or not B — everything but the two that carry both.
+    assert_eq!(ids(&lib, tags(true, &[not("100"), not("200")])), [2, 3, 4, 6]);
+}
+
+#[test]
+fn a_tag_nobody_carries_is_a_no_and_its_negation_a_yes() {
+    let lib = tagged();
+    assert_eq!(ids(&lib, tags(false, &[pick("999")])), Vec::<u64>::new());
+    assert_eq!(ids(&lib, tags(true, &[pick("999")])), Vec::<u64>::new());
+    assert_eq!(ids(&lib, tags(false, &[not("999")])), [1, 2, 3, 4, 5, 6]);
+    // A library that no track has a tag in is the same.
+    let bare = library_from(&sample());
+    assert_eq!(ids(&bare, tags(false, &[pick("100")])), Vec::<u64>::new());
+    assert_eq!(ids(&bare, tags(false, &[not("100")])), [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn a_column_with_no_pick_is_all() {
+    let lib = tagged();
+    for any in [false, true] {
+        let filter = tags(any, &[]);
+        assert!(filter.is_empty());
+        assert_eq!(ids(&lib, filter), [1, 2, 3, 4, 5, 6]);
+    }
+    assert!(!tags(false, &[not("100")]).is_empty());
+}
+
+#[test]
+fn tag_columns_combine_with_each_other_and_with_the_other_columns() {
+    let lib = tagged();
+    // Two columns, A in one and B in the other: both have to agree.
+    let two = TrackFilter {
+        tags: Some(vec![
+            TagFilter { any: false, picks: vec![pick("100")] },
+            TagFilter { any: true, picks: vec![not("200"), pick("300")] },
+        ]),
+        ..TrackFilter::default()
+    };
+    // Has A, and (lacks B, or has C): 2 (A, no B), 5 (A, B, C).
+    assert_eq!(ids(&lib, two), [2, 5]);
+    // The tag column and the rating column agree: rated 3, not tagged A.
+    let with_rating = TrackFilter {
+        ratings: Some(vec![3]),
+        tags: Some(vec![TagFilter { any: false, picks: vec![not("100")] }]),
+        ..TrackFilter::default()
+    };
+    assert_eq!(ids(&lib, with_rating), [4]);
+}
+
+#[test]
+fn the_tag_filter_applies_after_the_query_and_within_a_playlist() {
+    let mut lib = tagged();
+    let pl = add_playlist(&mut lib, "Set", &[5, 2, 0, 3]);
+    let view = lib.open_view(&ViewSpec {
+        source: TrackSource::Playlist(pl),
+        sort: SortColumn::TrackNo,
+        descending: false,
+        query: String::new(),
+        filter: tags(false, &[not("100")]),
+    });
+    // The playlist is tracks 6, 3, 1, 4 in that order; the ones without A
+    // are 6, 3 and 4, still in the playlist's order.
+    let order: Vec<u64> = view.rows.iter().map(|&r| lib.ids[r as usize]).collect();
+    assert_eq!(order, [6, 3, 4]);
 }
 
 #[test]

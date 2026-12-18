@@ -54,6 +54,12 @@
   gap: 8px;
 }
 .nameRow .input { flex: 1; }
+/* This app's own row, under the conditions. */
+.newestRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .grow { flex: 1; }
 
 .conditions {

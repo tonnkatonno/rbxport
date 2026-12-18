@@ -286,7 +286,10 @@ pub async fn open_view(state: State<'_, Arc<AppState>>, spec: ViewSpecDto) -> Ap
     if let crate::dto::TrackSourceDto::Folder { path } = &spec.source {
         return crate::explorer::open_folder(&state, path.clone(), &spec).await;
     }
+    // An intelligent playlist marked newest first opens in that order
+    // wherever the window leaves the order to the list.
     let parsed = spec_from_wire(&library, &spec);
+    let parsed = state.newest_first.lock().order(&library, parsed);
     // Sorting and filtering happen here, so this is the one that must not run
     // on the async thread.
     let handle = Arc::clone(&state);

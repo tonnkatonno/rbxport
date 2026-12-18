@@ -53,6 +53,11 @@ export type TreeAction =
   | "delete"
   | "addToShortcut"
   | "tagFromPlayers"
+  /** This app's own: a My Tag on every track below the node, or off them. */
+  | "tagTracks"
+  | "untagTracks"
+  /** This app's own: an intelligent playlist of the newest tracks, newest first. */
+  | "createNewestPlaylist"
   | "sortItems";
 
 /** The deck's ≡ menu: the choices it changes, and the one thing it does. */
@@ -244,17 +249,32 @@ export const MISSING_TRACK_MENU: readonly MenuRow<TrackAction>[] = [
  * rows would promise a feature that is not coming, which is a different
  * thing from one not built yet.
  *
- * `tagging` is the one row that is this app's own, as Generate Stems is on a
+ * `tagging` is a row that is this app's own, as Generate Stems is on a
  * track's menu: whether a playlist is the one a player's TAG TRACK button also
  * puts its track in (experimental). Left out, the menu is rekordbox's alone;
  * an intelligent playlist takes no track by hand, so it never has the row.
+ *
+ * `own` adds the rest of this app's rows at the foot: My Tag on every track
+ * below a folder or in a playlist (Add My Tag to All Tracks, and taking it off
+ * again), and Create Newest Tracks Playlist, which is on the Playlists heading
+ * as well. Left out, the menu is rekordbox's alone.
  */
 export function treeMenu(
   kind: "playlist" | "smartPlaylist" | "folder" | "collection",
   devices: readonly MenuTarget[] = [],
   hasChildren = true,
   tagging?: boolean,
+  own = false,
 ): readonly MenuRow<TreeAction>[] {
+  const newest: MenuEntry<TreeAction> = { label: "Create Newest Tracks Playlist", action: "createNewestPlaylist" };
+  const ownRows: MenuRow<TreeAction>[] = own
+    ? [
+        SEPARATOR,
+        { label: "Add My Tag to All Tracks", action: "tagTracks" },
+        { label: "Remove My Tag from All Tracks", action: "untagTracks" },
+        newest,
+      ]
+    : [];
   // Sort Items, on a folder and on the Playlists heading, only while there
   // is something under it: rekordbox leaves the row out of an empty one's
   // menu rather than greying it [OBS static, rekordbox 7.2.19 arm64
@@ -278,6 +298,7 @@ export function treeMenu(
       { label: "Create New Intelligent Playlist", action: "createSmartPlaylist" },
       { label: "Create New Folder", action: "createFolder" },
       ...(hasChildren ? [SEPARATOR, { label: "Sort Items", action: "sortItems" as const }] : []),
+      ...(own ? [SEPARATOR, newest] : []),
     ];
   }
   const folder = kind === "folder";
@@ -301,6 +322,7 @@ export function treeMenu(
       SEPARATOR,
       ...sortRows,
       { label: "Add To Shortcut", action: "addToShortcut" },
+      ...ownRows,
     ];
   }
   // An intelligent playlist is exported, renamed and deleted like any other;
@@ -338,6 +360,7 @@ export function treeMenu(
       SEPARATOR,
       { label: tagging ? "Stop Adding Tracks Tagged on Players" : "Add Tracks Tagged on Players", action: "tagFromPlayers" as const },
     ]),
+    ...ownRows,
   ];
 }
 

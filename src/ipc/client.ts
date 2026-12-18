@@ -15,7 +15,7 @@ import type {
   DatabaseDrive, EditHistoryState, ItunesLibrary, LibraryProblem, LibrarySummary, LinkPeerSeen, Meters,
   LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateReport, RowDto, ScriptRequest, Tick,
   TreeNode, ViewHandle, NextBuild, NextResult, GridAbApplied, GridAbRow, GridAbStatus,
-  SelectionDetails, TrackDetails, TrackLookups, RelatedPlaylist, StemsAuto, StemsProgress, StemsRun, StickStems,
+  SelectionDetails, TaggedTracks, TrackDetails, TrackLookups, RelatedPlaylist, StemsAuto, StemsProgress, StemsRun, StickStems,
 } from "./types";
 import { tauriInvoke } from "./invoke";
 
@@ -353,6 +353,7 @@ async function realBackend(): Promise<Backend> {
     onStemsProgress: (listener) => subscribe<StemsProgress>("stems:progress", listener),
     onStemsAuto: (listener) => subscribe<StemsAuto>("stems:auto", listener),
     setPlayerTagPlaylist: (playlist) => invoke<void>("set_player_tag_playlist", { playlist }),
+    setNewestFirstPlaylists: (playlists) => invoke<void>("set_newest_first_playlists", { playlists }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
     onExportProgress: (listener) => subscribe<ExportProgress>("export:progress", listener),
@@ -710,6 +711,8 @@ async function realBackend(): Promise<Backend> {
         invoke<EditHistoryState>("put_my_tag", { tracks, tag, on, comments: comments ?? false }),
       writeMyTagComments: (on) => invoke<EditHistoryState>("write_my_tag_comments", { on }),
       createMyTag: (category) => invoke<{ id: string; name: string }>("create_my_tag", { category }),
+      tagNodeTracks: (playlist, tag, on, comments) =>
+        invoke<TaggedTracks>("tag_node_tracks", { playlist, tag, on, comments: comments ?? false }),
       renameMyTag: (id, name, comments) => invoke<number>("rename_my_tag", { id, name, comments: comments ?? null }),
       deleteMyTag: (id, comments) => invoke<number>("delete_my_tag", { id, comments: comments ?? null }),
       clearArtwork: (tracks) => invoke<EditHistoryState>("clear_artwork", { tracks }),

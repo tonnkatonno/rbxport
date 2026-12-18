@@ -62,6 +62,9 @@ pub struct AppState {
     /// The playlist a player's TAG TRACK also puts its track in
     /// ([`crate::player_tag`]).
     pub(crate) player_tag: parking_lot::Mutex<crate::player_tag::PlayerTag>,
+    /// The intelligent playlists listed newest first
+    /// ([`crate::newest_first`]).
+    pub(crate) newest_first: parking_lot::Mutex<crate::newest_first::NewestFirst>,
 }
 
 /// What rekordbox 7.2.19 colours green in its track list, held for the life
@@ -314,6 +317,7 @@ impl AppState {
             drawing: parking_lot::Mutex::new(HashMap::new()),
             played: PlayedMarks::default(),
             player_tag: parking_lot::Mutex::default(),
+            newest_first: parking_lot::Mutex::default(),
         }
     }
 
@@ -1018,6 +1022,19 @@ pub fn filter_from_wire(library: &Library, dto: &TrackFilterDto) -> TrackFilter 
                         .iter()
                         .position(|&c| c == name)
                         .and_then(|at| u8::try_from(at + 1).ok())
+                })
+                .collect()
+        }),
+        tags: dto.tags.as_ref().map(|columns| {
+            columns
+                .iter()
+                .map(|column| rbl_index::TagFilter {
+                    any: column.any,
+                    picks: column
+                        .picks
+                        .iter()
+                        .map(|pick| rbl_index::TagPick { key: rbl_index::smart::my_tag_key(&pick.id), not: pick.not })
+                        .collect(),
                 })
                 .collect()
         }),

@@ -37,6 +37,7 @@ mod explorer;
 mod device_library;
 mod link;
 mod player_tag;
+mod newest_first;
 mod local_api;
 mod rx3_link;
 mod network_labels;
@@ -671,6 +672,7 @@ pub fn run() {
             commands::format_device,
             commands::export_tracks_to_device,
             player_tag::set_player_tag_playlist,
+            newest_first::set_newest_first_playlists,
             stems::generate_stems,
             stems::cancel_stems,
             stems::remove_stems,
@@ -760,6 +762,7 @@ pub fn run() {
             details::set_my_tags,
             details::selection_my_tags,
             details::put_my_tag,
+            details::tag_node_tracks,
             details::create_my_tag,
             details::rename_my_tag,
             details::delete_my_tag,

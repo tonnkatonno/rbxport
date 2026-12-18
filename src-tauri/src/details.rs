@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 
 use crate::commands::{blocking, each_track, edit, recorded_edit, write_error, Touched};
@@ -392,32 +392,194 @@ pub async fn put_my_tag<R: tauri::Runtime>(
     comments: Option<bool>,
 ) -> AppResult<crate::dto::EditHistoryDto> {
     recorded_edit(app, state, "put_my_tag", Touched::Tracks, "Track Edit", move |w| {
-        let mut edits: Vec<rbl_db::write::TrackTagEdit> = Vec::with_capacity(tracks.len());
-        for track in &tracks {
-            let step = match w.has_track(track) {
-                Ok(false) => continue,
-                Ok(true) => w.put_my_tag_with_undo(track, &tag, on),
-                Err(error) => Err(error),
-            };
-            match step {
-                Ok((_, edit)) => {
-                    if !edit.is_empty() {
-                        edits.push(edit);
-                    }
-                }
-                Err(error) => {
-                    for applied in edits.iter().rev() {
-                        if let Err(undo) = w.undo_tag_edit(applied) {
-                            tracing::error!(%undo, "a My Tag edit could not be put back after a failure");
-                        }
-                    }
-                    return Err(error);
-                }
-            }
-        }
+        let edits = put_tag_on_each(w, &tracks, &tag, on)?;
         let comments = if comments.unwrap_or(false) { refresh_comments(w, &tracks, &edits)? } else { Vec::new() };
         Ok(LibraryEdit::TrackTags { tags: edits, comments })
     }).await
+}
+
+/// `tag` put on each of `tracks`, or taken off: every track or none, as
+/// [`each_track`]. The edits of the tracks that changed, for the history; a
+/// track no longer in the collection is passed over.
+fn put_tag_on_each(
+    w: &mut rbl_db::write::Writer,
+    tracks: &[String],
+    tag: &str,
+    on: bool,
+) -> Result<Vec<rbl_db::write::TrackTagEdit>, rbl_db::DbError> {
+    let mut edits: Vec<rbl_db::write::TrackTagEdit> = Vec::with_capacity(tracks.len());
+    for track in tracks {
+        let step = match w.has_track(track) {
+            Ok(false) => continue,
+            Ok(true) => w.put_my_tag_with_undo(track, tag, on),
+            Err(error) => Err(error),
+        };
+        match step {
+            Ok((_, edit)) => {
+                if !edit.is_empty() {
+                    edits.push(edit);
+                }
+            }
+            Err(error) => {
+                for applied in edits.iter().rev() {
+                    if let Err(undo) = w.undo_tag_edit(applied) {
+                        tracing::error!(%undo, "a My Tag edit could not be put back after a failure");
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(edits)
+}
+
+/// Which My Tag [`tag_node_tracks`] works with.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum TagChoice {
+    /// A tag the library has, by its id.
+    Existing { id: String },
+    /// A tag made first, under `name` at the end of `category`. A tag of
+    /// that name in the category is the one meant, and is used as it is.
+    New { category: String, name: String },
+}
+
+/// What [`tag_node_tracks`] did.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaggedTracksDto {
+    /// What Undo and Redo offer now.
+    pub history: crate::dto::EditHistoryDto,
+    /// The tag, as it is named. `None` when the list held no track and so
+    /// nothing was done.
+    pub tag: Option<NewMyTagDto>,
+    /// The tracks the list holds, each counted once.
+    pub tracks: u32,
+    /// The tracks whose My Tags changed; the others had the tag already, or
+    /// lacked it.
+    pub changed: u32,
+    /// Whether this made the tag.
+    pub created: bool,
+}
+
+/// The tracks a playlist, an intelligent playlist or a folder holds, each
+/// once: an intelligent playlist's as its rule admits them now, a folder's
+/// from every playlist below it at any depth.
+fn node_tracks(library: &rbl_index::Library, playlist: &str) -> AppResult<Vec<String>> {
+    let gone = || AppError::new(ErrorKind::NotFound, "That playlist is no longer in the library.");
+    let playlists = library.playlists();
+    let index = playlist.parse::<u64>().ok().and_then(|id| playlists.index_of(id)).ok_or_else(gone)?;
+    let source = if playlists.is_folder(index) {
+        rbl_index::TrackSource::PlaylistFolder(index)
+    } else if playlists.is_smart(index) {
+        rbl_index::TrackSource::SmartPlaylist(index)
+    } else {
+        rbl_index::TrackSource::Playlist(index)
+    };
+    let mut seen = std::collections::HashSet::new();
+    Ok(library
+        .source_rows_unlocked(&playlists, &source)
+        .into_iter()
+        .filter(|row| seen.insert(*row))
+        .filter_map(|row| library.ids.get(row as usize).map(ToString::to_string))
+        .collect())
+}
+
+/// The tag `choice` names as (id, name, whether this made it), made first
+/// when it is new.
+fn resolve_tag(w: &mut rbl_db::write::Writer, choice: &TagChoice) -> Result<(String, String, bool), rbl_db::DbError> {
+    let tags = rbl_db::export_info::my_tags(w.library().connection())?;
+    match choice {
+        TagChoice::Existing { id } => {
+            let tag = tags
+                .iter()
+                .find(|tag| tag.attribute == 0 && tag.id == *id)
+                .ok_or_else(|| rbl_db::DbError::WriteRefused(format!("no My Tag {id}")))?;
+            Ok((tag.id.clone(), tag.name.clone(), false))
+        }
+        TagChoice::New { category, name } => {
+            let name = name.trim();
+            if let Some(tag) = tags.iter().find(|tag| tag.attribute == 0 && tag.parent == *category && tag.name == name) {
+                return Ok((tag.id.clone(), tag.name.clone(), false));
+            }
+            let made = w.create_my_tag(category)?;
+            if let Err(error) = w.rename_my_tag(&made.id, name) {
+                // Made a moment ago and on no track: take it back out.
+                if let Err(undo) = w.delete_my_tag(&made.id) {
+                    tracing::error!(%undo, "a My Tag could not be taken back after it was refused its name");
+                }
+                return Err(error);
+            }
+            Ok((made.id, name.to_owned(), true))
+        }
+    }
+}
+
+/// Puts a My Tag on every track of a playlist, an intelligent playlist or a
+/// folder (every playlist below it, at any depth), or takes it off, as one
+/// step of history.
+///
+/// It is the tag of the My Tag panel, so rekordbox and the players see it
+/// too; the tracks are tagged as they are now, and one that joins the list
+/// later is not. A tag that is new is made first, and stays when the step
+/// is undone, as the panel's own new tags do. Every track or none, as
+/// [`put_my_tag`]; a tag made for an edit that then fails is taken back.
+/// With `comments` (Add "My Tag" to the "Comments" on, #605) each track's
+/// comment is rewritten too.
+#[tauri::command]
+pub async fn tag_node_tracks<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    playlist: String,
+    tag: TagChoice,
+    on: bool,
+    comments: Option<bool>,
+) -> AppResult<TaggedTracksDto> {
+    if !on && matches!(tag, TagChoice::New { .. }) {
+        return Err(AppError::new(ErrorKind::Malformed, "Only a tag the library has can be taken off."));
+    }
+    let library = state.library()?;
+    let tracks = {
+        let library = Arc::clone(&library);
+        blocking("tag_node_tracks_list", move || node_tracks(&library, &playlist)).await?
+    };
+    let held = u32::try_from(tracks.len()).unwrap_or(u32::MAX);
+    if tracks.is_empty() {
+        return Ok(TaggedTracksDto {
+            history: crate::commands::current_history(&state),
+            tag: None,
+            tracks: 0,
+            changed: 0,
+            created: false,
+        });
+    }
+    let done = Arc::new(parking_lot::Mutex::new(None::<(NewMyTagDto, u32, bool)>));
+    let slot = Arc::clone(&done);
+    let history = recorded_edit(app, state, "tag_node_tracks", Touched::Tracks, "Track Edit", move |w| {
+        let (id, name, created) = resolve_tag(w, &tag)?;
+        let outcome = put_tag_on_each(w, &tracks, &id, on).and_then(|edits| {
+            let comments = if comments.unwrap_or(false) { refresh_comments(w, &tracks, &edits)? } else { Vec::new() };
+            Ok((edits, comments))
+        });
+        let (edits, comments) = match outcome {
+            Ok(done) => done,
+            Err(error) => {
+                if created {
+                    if let Err(undo) = w.delete_my_tag(&id) {
+                        tracing::error!(%undo, "a My Tag could not be taken back after its tracks failed");
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let changed = u32::try_from(edits.len()).unwrap_or(u32::MAX);
+        *slot.lock() = Some((NewMyTagDto { id, name }, changed, created));
+        Ok(LibraryEdit::TrackTags { tags: edits, comments })
+    }).await?;
+    let Some((tag, changed, created)) = done.lock().take() else {
+        return Err(AppError::new(ErrorKind::Malformed, "The tracks were not tagged."));
+    };
+    Ok(TaggedTracksDto { history, tag: Some(tag), tracks: held, changed, created })
 }
 
 /// Preferences > Advanced > Browse > My Tag > Add "My Tag" to the
@@ -661,4 +823,189 @@ pub async fn set_track_field<R: tauri::Runtime>(
         Ok(LibraryEdit::KeyEdit { tracks, files })
     })
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use rbl_db::fixture::{self, track_id, MY_TAG_CATEGORY, MY_TAG_PEAK, MY_TAG_WARM_UP};
+    use rbl_index::smart::my_tag_key;
+
+    /// The nodes of the library the tests tag, by id.
+    struct Nodes {
+        /// `F`: the playlist `A` (tracks 1, 2) and the folder `S` with `B`
+        /// (tracks 2, 3), so track 2 is in the folder twice.
+        folder: String,
+        a: String,
+        /// An intelligent playlist of the tracks that have Warm-up: 5 and 6.
+        smart: String,
+        empty_folder: String,
+    }
+
+    /// An app over a fixture library with those nodes, as the window drives
+    /// it.
+    fn app_with_nodes() -> (tempfile::TempDir, tauri::App<tauri::test::MockRuntime>, Nodes) {
+        let dir = tempfile::tempdir().unwrap();
+        let location = fixture::build(dir.path(), fixture::Shape::default()).unwrap();
+        let mut writer = rbl_db::write::Writer::open(location.clone(), dir.path().join("backups")).unwrap();
+        writer.disable_automatic_backups();
+        let folder = writer.create_folder("F", "root").unwrap();
+        let a = writer.create_playlist("A", &folder).unwrap();
+        writer.add_tracks(&a, &[track_id(1), track_id(2)]).unwrap();
+        let inner = writer.create_folder("S", &folder).unwrap();
+        let b = writer.create_playlist("B", &inner).unwrap();
+        writer.add_tracks(&b, &[track_id(2), track_id(3)]).unwrap();
+        for track in [5, 6] {
+            writer.set_my_tags(&track_id(track), &[MY_TAG_WARM_UP.to_owned()]).unwrap();
+        }
+        let smart = writer
+            .create_smart_playlist("Warm", "root", |id| {
+                format!(
+                    r#"<NODE Id="{id}" LogicalOperator="1" AutomaticUpdate="1"><CONDITION PropertyName="myTag" Operator="8" ValueUnit="" ValueLeft="{MY_TAG_WARM_UP}" ValueRight=""/></NODE>"#
+                )
+            })
+            .unwrap();
+        let empty_folder = writer.create_folder("Empty", "root").unwrap();
+        drop(writer);
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        (dir, app, Nodes { folder, a, smart, empty_folder })
+    }
+
+    fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+        tauri::async_runtime::block_on(future)
+    }
+
+    fn tag_node(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        node: &str,
+        tag: TagChoice,
+        on: bool,
+    ) -> AppResult<TaggedTracksDto> {
+        run(tag_node_tracks(app.handle().clone(), app.state(), node.to_owned(), tag, on, None))
+    }
+
+    fn peak() -> TagChoice {
+        TagChoice::Existing { id: MY_TAG_PEAK.to_owned() }
+    }
+
+    /// The fixture tracks (by number) that carry the tag, as the index the
+    /// lists and the filter read has it.
+    fn carrying(app: &tauri::App<tauri::test::MockRuntime>, tag: &str) -> Vec<usize> {
+        let library = app.state::<Arc<AppState>>().library().unwrap();
+        let key = my_tag_key(tag);
+        (0..40)
+            .filter(|&track| {
+                let row = library.row_of(&track_id(track)).unwrap();
+                library.my_tag_keys(row as usize).contains(&key)
+            })
+            .collect()
+    }
+
+    fn can_undo(app: &tauri::App<tauri::test::MockRuntime>) -> bool {
+        crate::commands::current_history(&app.state::<Arc<AppState>>()).can_undo
+    }
+
+    #[test]
+    fn a_folder_tags_every_track_below_it_once_and_undo_takes_the_tag_off() {
+        let (_dir, app, nodes) = app_with_nodes();
+        assert!(!can_undo(&app));
+        let done = tag_node(&app, &nodes.folder, peak(), true).unwrap();
+        // Tracks 1 and 2 from `A`, 2 again and 3 from the folder below.
+        assert_eq!((done.tracks, done.changed, done.created), (3, 3, false));
+        let tag = done.tag.unwrap();
+        assert_eq!((tag.id.as_str(), tag.name.as_str()), (MY_TAG_PEAK, "Peak"));
+        assert_eq!(carrying(&app, MY_TAG_PEAK), [1, 2, 3]);
+        assert!(done.history.can_undo);
+        assert_eq!(done.history.undo_label.as_deref(), Some("Track Edit"));
+
+        // The ones that have it already are not changed again, and make no
+        // step of history.
+        let again = tag_node(&app, &nodes.folder, peak(), true).unwrap();
+        assert_eq!((again.tracks, again.changed), (3, 0));
+
+        run(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap();
+        assert_eq!(carrying(&app, MY_TAG_PEAK), Vec::<usize>::new());
+        assert!(!can_undo(&app));
+    }
+
+    #[test]
+    fn a_playlist_an_intelligent_playlist_and_taking_the_tag_off() {
+        let (_dir, app, nodes) = app_with_nodes();
+        // Only the playlist's own tracks.
+        let done = tag_node(&app, &nodes.a, peak(), true).unwrap();
+        assert_eq!((done.tracks, done.changed), (2, 2));
+        assert_eq!(carrying(&app, MY_TAG_PEAK), [1, 2]);
+        // An intelligent playlist: the tracks its rule admits now. Tracks 5
+        // and 6 have Warm-up, and keep it.
+        let done = tag_node(&app, &nodes.smart, peak(), true).unwrap();
+        assert_eq!((done.tracks, done.changed), (2, 2));
+        assert_eq!(carrying(&app, MY_TAG_PEAK), [1, 2, 5, 6]);
+        assert_eq!(carrying(&app, MY_TAG_WARM_UP), [5, 6]);
+        // Taken off a folder: the tracks of it that had it lose it, the
+        // others are as they were.
+        let done = tag_node(&app, &nodes.folder, peak(), false).unwrap();
+        assert_eq!((done.tracks, done.changed), (3, 2));
+        assert_eq!(carrying(&app, MY_TAG_PEAK), [5, 6]);
+    }
+
+    #[test]
+    fn a_new_tag_is_made_once_and_kept_when_the_step_is_undone() {
+        let (_dir, app, nodes) = app_with_nodes();
+        let new = || TagChoice::New { category: MY_TAG_CATEGORY.to_owned(), name: " minimal ".to_owned() };
+        let done = tag_node(&app, &nodes.a, new(), true).unwrap();
+        let tag = done.tag.unwrap();
+        assert_eq!((tag.name.as_str(), done.created, done.changed), ("minimal", true, 2));
+        assert_eq!(carrying(&app, &tag.id), [1, 2]);
+        // The index's tag list, which the filter bar draws its chips from,
+        // has it in the category.
+        let names = |app: &tauri::App<tauri::test::MockRuntime>| {
+            let library = app.state::<Arc<AppState>>().library().unwrap();
+            library.my_tags().iter().find(|category| category.name == "Situation").unwrap().tags.clone()
+        };
+        assert!(names(&app).contains(&"minimal".to_owned()));
+
+        run(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap();
+        assert_eq!(carrying(&app, &tag.id), Vec::<usize>::new());
+        assert!(names(&app).contains(&"minimal".to_owned()), "a tag made for the step stays when it is undone");
+
+        // The same name again is the tag that is there, not a second one.
+        let again = tag_node(&app, &nodes.folder, new(), true).unwrap();
+        let tag_again = again.tag.unwrap();
+        assert_eq!((tag_again.id.as_str(), again.created), (tag.id.as_str(), false));
+        assert_eq!(names(&app).iter().filter(|name| *name == "minimal").count(), 1);
+        assert_eq!(carrying(&app, &tag.id), [1, 2, 3]);
+    }
+
+    #[test]
+    fn what_cannot_be_tagged_is_refused_or_left_alone() {
+        let (_dir, app, nodes) = app_with_nodes();
+        // A folder with nothing in it: nothing to do, and no tag is made.
+        let new = TagChoice::New { category: MY_TAG_CATEGORY.to_owned(), name: "minimal".to_owned() };
+        let done = tag_node(&app, &nodes.empty_folder, new, true).unwrap();
+        assert_eq!((done.tracks, done.changed, done.created), (0, 0, false));
+        assert!(done.tag.is_none() && !done.history.can_undo);
+        let library = app.state::<Arc<AppState>>().library().unwrap();
+        assert!(!library.my_tags().iter().any(|category| category.tags.contains(&"minimal".to_owned())));
+        // A playlist that is gone.
+        let error = tag_node(&app, "424242", peak(), true).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        // A tag that is not in the library.
+        let unknown = TagChoice::Existing { id: "999999".to_owned() };
+        assert!(tag_node(&app, &nodes.a, unknown, true).is_err());
+        assert_eq!(carrying(&app, MY_TAG_PEAK), Vec::<usize>::new());
+        // Only a tag the library has can be taken off.
+        let new = TagChoice::New { category: MY_TAG_CATEGORY.to_owned(), name: "x".to_owned() };
+        assert_eq!(tag_node(&app, &nodes.a, new, false).unwrap_err().kind, ErrorKind::Malformed);
+        // A name the category cannot take leaves no tag behind.
+        let blank = TagChoice::New { category: MY_TAG_CATEGORY.to_owned(), name: "  ".to_owned() };
+        assert!(tag_node(&app, &nodes.a, blank, true).is_err());
+        let library = app.state::<Arc<AppState>>().library().unwrap();
+        assert_eq!(library.my_tags().iter().find(|category| category.name == "Situation").unwrap().tags, ["Peak", "Warm-up"]);
+    }
 }

@@ -27,7 +27,7 @@ import type { TrackSearchField } from "@/lib/search";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { droppedFilePaths, getBackend, subscribeNativeFileDrops } from "@/ipc/client";
 import type {
-  Backend, DeckId, DeckTick, Device, ImportReport, LibraryProblem, LibrarySummary, RowDto, SortColumn, TrackField, TreeNode, ViewSpec,
+  Backend, DeckId, DeckTick, Device, ImportReport, LibraryProblem, LibrarySummary, RowDto, SortColumn, TagChoice, TrackField, TreeNode, ViewSpec,
 } from "@/ipc/types";
 import { TREE_ROOT } from "@/ipc/types";
 import { TrackTable, type TrackDrag } from "@/views/browser/TrackTable";
@@ -92,7 +92,8 @@ import { autoAnalysisOffer, takeRemainingPages } from "@/lib/autoAnalysis";
 import type { LibraryQuestion } from "@/views/library/NewLibraryDialog";
 import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
-import { EMPTY_FILTER, toSpecFilter, type FilterState } from "@/lib/trackFilter";
+import { EMPTY_FILTER, pruneTagPicks, toSpecFilter, type FilterState } from "@/lib/trackFilter";
+import { findTags } from "@/lib/myTags";
 import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
@@ -127,6 +128,7 @@ const UpdateManager = lazy(() => import("@/views/update/UpdateManager").then(m =
 const Preferences = lazy(() => import("@/views/settings/Preferences").then(m => ({ default: m.Preferences })));
 const SyncManager = lazy(() => import("@/views/sync/SyncManager").then(m => ({ default: m.SyncManager })));
 const SmartPlaylistEditor = lazy(() => import("@/views/tree/SmartPlaylistEditor").then(m => ({ default: m.SmartPlaylistEditor })));
+const MyTagDialog = lazy(() => import("@/views/tree/MyTagDialog").then(m => ({ default: m.MyTagDialog })));
 const MissingFileManager = lazy(() => import("@/views/library/MissingFileManager").then(m => ({ default: m.MissingFileManager })));
 
 const SHOW_MAIN_SUPPORT = true;
@@ -1578,17 +1580,26 @@ function AppBody() {
     [write, tree],
   );
 
+  // The intelligent playlists listed newest first, by id: a rule says which
+  // tracks are in a list and never in which order, so the order is a choice
+  // of this app's, kept in its preferences and told to the backend (below).
+  const newestFirst = stickDefaults.newestFirstPlaylists;
   // The intelligent playlist editor: over a new rule under a node, or over
-  // an existing playlist's, read from the backend first.
+  // an existing playlist's, read from the backend first. `newest` is whether
+  // the list is listed newest first.
   const [smartEditor, setSmartEditor] = useState<
-    { mode: "create"; parent: string; name: string; rule: SmartRule } | { mode: "edit"; id: string; name: string; rule: SmartRule } | null
+    | { mode: "create"; parent: string; name: string; rule: SmartRule; newest: boolean }
+    | { mode: "edit"; id: string; name: string; rule: SmartRule; newest: boolean }
+    | null
   >(null);
-  // The My Tags a rule can name, read each time the editor opens so a tag
-  // made since is there to pick.
+  // The My Tags a rule can name and the filter bar's tag columns draw, read
+  // each time the editor or the bar opens and whenever the library changes,
+  // so a tag made since is there to pick.
   const [smartTags, setSmartTags] = useState<TrackLookups["myTagCategories"]>([]);
   const smartEditorOpen = smartEditor !== null;
+  const tagsWanted = smartEditorOpen || filterOpen;
   useEffect(() => {
-    if (!smartEditorOpen) return;
+    if (!tagsWanted) return;
     let live = true;
     void getBackend()
       .then((b) => b.trackLookups())
@@ -1599,7 +1610,11 @@ function AppBody() {
     return () => {
       live = false;
     };
-  }, [smartEditorOpen]);
+  }, [tagsWanted, libraryGeneration]);
+  // A tag deleted since it was picked in the bar stops narrowing the list.
+  useEffect(() => {
+    setFilterState((state) => pruneTagPicks(state, smartTags));
+  }, [smartTags]);
   const createSmartPlaylistIn = useCallback(
     (node: TreeNode) => {
       setSmartEditor({
@@ -1607,9 +1622,38 @@ function AppBody() {
         parent: parentFor(tree, node),
         name: "Untitled Intelligent List",
         rule: { logic: "all", conditions: [] },
+        newest: false,
       });
     },
     [tree],
+  );
+  // Create Newest Tracks Playlist: the editor over a rule that leaves out
+  // what is tagged "minimal", when the library has such a tag, listed newest
+  // first. The tags are read first, so one made a moment ago is found.
+  const createNewestPlaylistIn = useCallback(
+    (node: TreeNode) => {
+      void (async () => {
+        const backend = await getBackend();
+        let categories = smartTags;
+        try {
+          categories = (await backend.trackLookups()).myTagCategories;
+          setSmartTags(categories);
+        } catch {
+          // The editor offers the tags it had.
+        }
+        setSmartEditor({
+          mode: "create",
+          parent: parentFor(tree, node),
+          name: "Newest",
+          rule: {
+            logic: "all",
+            conditions: [{ property: "myTag", operator: "9", left: findTags(categories, "minimal")[0]?.id ?? "", right: "", unit: "" }],
+          },
+          newest: true,
+        });
+      })();
+    },
+    [tree, smartTags],
   );
   const editSmartPlaylist = useCallback(
     (node: TreeNode) => {
@@ -1617,30 +1661,91 @@ function AppBody() {
         const backend = await getBackend();
         try {
           const rule = await backend.smartRule(node.id);
-          setSmartEditor({ mode: "edit", id: node.id, name: node.name, rule });
+          setSmartEditor({ mode: "edit", id: node.id, name: node.name, rule, newest: newestFirst.includes(node.id) });
         } catch (e) {
           refuse(e instanceof Error ? e.message : "That rule could not be read.");
         }
       })();
     },
-    [refuse],
+    [refuse, newestFirst],
+  );
+  // Lists a playlist newest first, or stops. The choice is a preference, so
+  // it survives a restart.
+  const markNewestFirst = useCallback(
+    (id: string, on: boolean) => {
+      if (newestFirst.includes(id) === on) return;
+      prefs.update("djSystem", { newestFirstPlaylists: on ? [...newestFirst, id] : newestFirst.filter((other) => other !== id) });
+    },
+    [prefs, newestFirst],
   );
   const saveSmartPlaylist = useCallback(
-    (name: string, rule: SmartRule) => {
+    (name: string, rule: SmartRule, newest?: boolean) => {
       const editing = smartEditor;
       setSmartEditor(null);
       if (editing === null) return;
+      // The playlist whose order is set, known once it is saved.
+      const ordered: { id: string | null } = { id: null };
+      void (async () => {
+        const saved = await writeNow(async (backend) => {
+          if (editing.mode === "create") {
+            const before = new Set((await backend.playlistTree()).map((node) => node.id));
+            await backend.edits.createSmartPlaylist(name, editing.parent, rule);
+            // The backend answers with the generation and not the id: the
+            // new playlist is the intelligent one the tree gained.
+            if (newest) {
+              ordered.id = (await backend.playlistTree()).find((node) => node.kind === "smartPlaylist" && !before.has(node.id))?.id ?? null;
+            }
+            return `Created ${name}.`;
+          }
+          await backend.edits.setSmartRule(editing.id, rule);
+          if (name !== editing.name) await backend.edits.renamePlaylist(editing.id, name);
+          if (newest !== undefined) ordered.id = editing.id;
+          return `Saved ${name}.`;
+        });
+        // After the tree has it: a mark for a playlist the tree lacks is one
+        // that is cleaned away as stale.
+        if (saved && ordered.id !== null && newest !== undefined) markNewestFirst(ordered.id, newest);
+      })();
+    },
+    [smartEditor, writeNow, markNewestFirst],
+  );
+
+  // Add My Tag to All Tracks and Remove My Tag from All Tracks: the dialog,
+  // then one edit over the tracks of the playlist or folder. The tags are
+  // read first, so one made a moment ago is there to name.
+  const [tagDialog, setTagDialog] = useState<{ node: TreeNode; add: boolean } | null>(null);
+  const openTagDialog = useCallback((node: TreeNode, add: boolean) => {
+    void (async () => {
+      try {
+        setSmartTags((await (await getBackend()).trackLookups()).myTagCategories);
+      } catch {
+        // The dialog offers the tags it had.
+      }
+      setTagDialog({ node, add });
+    })();
+  }, []);
+  const tagNodeTracks = useCallback(
+    (choice: TagChoice) => {
+      const dialog = tagDialog;
+      setTagDialog(null);
+      if (dialog === null) return;
+      const { node, add } = dialog;
       write(async (backend) => {
-        if (editing.mode === "create") {
-          await backend.edits.createSmartPlaylist(name, editing.parent, rule);
-          return `Created ${name}.`;
+        const done = await backend.edits.tagNodeTracks(node.id, choice, add, advancedPrefs.myTagComments);
+        if (done.tag === null) return t("There is no track in {name}.", { name: node.name });
+        const tag = done.tag.name;
+        const what = t(done.changed === 1 ? "{count} track" : "{count} tracks", { count: done.changed });
+        if (done.changed === 0) {
+          return add
+            ? t("Every track in {name} has {tag} already.", { name: node.name, tag })
+            : t("No track in {name} has {tag}.", { name: node.name, tag });
         }
-        await backend.edits.setSmartRule(editing.id, rule);
-        if (name !== editing.name) await backend.edits.renamePlaylist(editing.id, name);
-        return `Saved ${name}.`;
+        return add
+          ? t("Added {tag} to {what} in {name}.", { tag, what, name: node.name })
+          : t("Removed {tag} from {what} in {name}.", { tag, what, name: node.name });
       });
     },
-    [smartEditor, write],
+    [tagDialog, write, advancedPrefs.myTagComments, t],
   );
 
   // Add Artwork on a playlist: pick a picture, file it with the playlist.
@@ -1738,6 +1843,20 @@ function AppBody() {
       prefs.update("djSystem", { playerTagPlaylist: null });
     }
   }, [sessionReady, tree, tagPlaylist, prefs]);
+  // The playlists listed newest first are told to the backend at start and at
+  // every change, as the playlist the players' tags go in is: the lists over
+  // LINK are opened there, not in this window.
+  useEffect(() => {
+    void (async () => (await getBackend()).setNewestFirstPlaylists(newestFirst))();
+  }, [newestFirst]);
+  // Playlists deleted since, or in a library that is not the one they were
+  // marked in, leave marks that name nothing: they go, once the tree is the
+  // library's own and not the copy kept from last time.
+  useEffect(() => {
+    if (!sessionReady) return;
+    const alive = newestFirst.filter((id) => tree.some((node) => node.id === id && node.kind === "smartPlaylist"));
+    if (alive.length !== newestFirst.length) prefs.update("djSystem", { newestFirstPlaylists: alive });
+  }, [sessionReady, tree, newestFirst, prefs]);
   const railShortcuts = useMemo(
     () =>
       viewPrefs.shortcuts.flatMap((id) => {
@@ -3119,7 +3238,7 @@ function AppBody() {
   const showInformation = useCallback((row: RowDto) => { setPlayerTrack(row); setInfoOpen(true); setMyTagOpen(false); }, []);
   const toggleFilter = useCallback(() => setFilterOpen(was => !was), []);
   const filterBar = useMemo(() => <TrackFilter state={filterState} onChange={setFilterState}
-    values={filterValues} masterBpmX100={masterBpmX100} />, [filterState, filterValues, masterBpmX100]);
+    values={filterValues} masterBpmX100={masterBpmX100} myTags={smartTags} />, [filterState, filterValues, masterBpmX100, smartTags]);
   const subTree = useMemo(() => ({
     dragging: draggedTracks !== null, onDropTracks: addDraggedTo,
     draggingToDevice: draggedTracks !== null && !hasLooseId(draggedTracks.ids), onDropTracksOnDevice: exportDraggedTo,
@@ -3131,12 +3250,13 @@ function AppBody() {
     onCreateSmartPlaylist: createSmartPlaylistIn, onEditSmartPlaylist: editSmartPlaylist,
     onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems,
     tagPlaylistId: tagPlaylist, onTagFromPlayers: tagFromPlayers,
+    onTagTracks: openTagDialog, onCreateNewestPlaylist: createNewestPlaylistIn,
     onEjectDevice: (node: TreeNode) => { void ejectDeviceFromTree(node); },
     ejectingDeviceId, deviceBusy: syncing || exportRunning || ejectingDeviceId !== null, readOnly,
   }), [
     draggedTracks, addDraggedTo, exportDraggedTo, readOnly, importDroppedFilesTo, exportPlaylist, menuDevices, exportPlaylistFile,
     createPlaylistIn, createFolderIn, deleteNode, renameNode, moveNode, expandNode,
-    viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist,
+    viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist, openTagDialog, createNewestPlaylistIn,
     addPlaylistArtwork, addToShortcut, sortItems, ejectDeviceFromTree, ejectingDeviceId, syncing,
     exportRunning, tagPlaylist, tagFromPlayers,
   ]);
@@ -3361,6 +3481,8 @@ function AppBody() {
           onAddToShortcut={addToShortcut}
           tagPlaylistId={tagPlaylist}
           onTagFromPlayers={tagFromPlayers}
+          onTagTracks={openTagDialog}
+          onCreateNewestPlaylist={createNewestPlaylistIn}
           onSortItems={sortItems}
           onSearchingChange={setTreeSearching}
           railShortcuts={railShortcuts}
@@ -3631,8 +3753,19 @@ function AppBody() {
           name={smartEditor.name}
           rule={smartEditor.rule}
           myTags={smartTags}
+          newestFirst={smartEditor.newest}
           onSave={saveSmartPlaylist}
           onCancel={() => setSmartEditor(null)}
+        />
+      ) : null}
+      {tagDialog ? (
+        <MyTagDialog
+          add={tagDialog.add}
+          target={tagDialog.node.name}
+          folder={tagDialog.node.kind === "folder"}
+          categories={smartTags}
+          onChoose={tagNodeTracks}
+          onCancel={() => setTagDialog(null)}
         />
       ) : null}
 

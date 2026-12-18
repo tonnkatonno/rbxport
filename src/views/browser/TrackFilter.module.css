@@ -194,7 +194,7 @@
 .dot[data-color="Blue"] { background: var(--c-comment-blue); }
 .dot[data-color="Purple"] { background: var(--c-comment-purple); }
 
-/* --- Tag columns: drawn, inert ------------------------------------------ */
+/* --- Tag columns -------------------------------------------------------- */
 
 .andOr {
   display: flex;
@@ -234,6 +234,20 @@
   font-size: var(--f-size-ui);
   white-space: nowrap;
   overflow: hidden;
+  /* A name wider than the narrow column ends in an ellipsis, and the whole
+     of it is in the chip's tooltip. */
+  text-overflow: ellipsis;
+  cursor: default;
+}
+/* The tracks must have the tag: the picked row's blue, as in the other lists. */
+.chip[data-state="has"] {
+  background: var(--c-filter-accent);
+  color: var(--c-filter-text);
+}
+/* The tracks must lack it, shown as `!tag`. */
+.chip[data-state="not"] {
+  color: var(--c-comment-red);
+  box-shadow: inset 0 0 0 1px var(--c-comment-red);
 }
 
 /* --- RST and the foot --------------------------------------------------- */

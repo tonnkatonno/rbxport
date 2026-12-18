@@ -27,6 +27,11 @@
  * `rbl_index::smart`), checked against rules rekordbox 7.2.14 wrote
  * (issue #151). A colour is picked from the eight and No Color, as
  * rekordbox's list offers, and stored by its `ColorID`.
+ *
+ * One row is this app's own: "List the newest tracks first". A rule says
+ * which tracks are in the list and never in which order, so the order is
+ * kept by the app (see `newest_first.rs`) and shown only where the caller
+ * keeps the choice.
  */
 import { useEffect, useRef, useState } from "react";
 
@@ -41,7 +46,12 @@ export interface SmartPlaylistEditorProps {
   rule: SmartRule;
   /** The library's My Tags by category, for a My Tag condition's value. */
   myTags?: TrackLookups["myTagCategories"];
-  onSave: (name: string, rule: SmartRule) => void;
+  /**
+   * Whether the list is listed newest first, by the day its tracks were
+   * added. Absent, the editor has no such box and saves the rule alone.
+   */
+  newestFirst?: boolean;
+  onSave: (name: string, rule: SmartRule, newestFirst?: boolean) => void;
   onCancel: () => void;
 }
 
@@ -167,8 +177,9 @@ export function emptyCondition(): SmartCondition {
   return { property: "artist", operator: "1", left: "", right: "", unit: "" };
 }
 
-export function SmartPlaylistEditor({ title, name: initialName, rule: initialRule, myTags = [], onSave, onCancel }: SmartPlaylistEditorProps) {
+export function SmartPlaylistEditor({ title, name: initialName, rule: initialRule, myTags = [], newestFirst, onSave, onCancel }: SmartPlaylistEditorProps) {
   const [name, setName] = useState(initialName);
+  const [newest, setNewest] = useState(newestFirst ?? false);
   const [logic, setLogic] = useState<"all" | "any">(initialRule.logic === "any" ? "any" : "all");
   const [conditions, setConditions] = useState<SmartCondition[]>(
     initialRule.conditions.length === 0 ? [emptyCondition()] : initialRule.conditions.map(asRead),
@@ -402,13 +413,28 @@ export function SmartPlaylistEditor({ title, name: initialName, rule: initialRul
               );
             })}
           </div>
+          {newestFirst === undefined ? null : (
+            <label className={styles.newestRow}>
+              <input
+                type="checkbox"
+                checked={newest}
+                onChange={(e) => setNewest(e.target.checked)}
+                aria-label="List the newest tracks first"
+              />
+              <span>List the newest tracks first</span>
+            </label>
+          )}
         </div>
         <footer className={styles.footer}>
           <button
             type="button"
             className={styles.button}
             disabled={!canSave}
-            onClick={() => onSave(name.trim(), { logic, conditions: conditions.map((c) => ({ ...c, left: c.left.trim(), right: c.right.trim() })) })}
+            onClick={() => {
+              const rule: SmartRule = { logic, conditions: conditions.map((c) => ({ ...c, left: c.left.trim(), right: c.right.trim() })) };
+              if (newestFirst === undefined) onSave(name.trim(), rule);
+              else onSave(name.trim(), rule, newest);
+            }}
           >
             OK
           </button>

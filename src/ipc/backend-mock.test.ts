@@ -591,3 +591,66 @@ describe("mock Relocate Undo (#502)", () => {
     expect(await missingIds(backend)).toEqual(missing);
   });
 });
+
+describe("mock My Tag on a whole playlist or folder, and the tag filter", () => {
+  const collection = { source: { kind: "collection" as const }, sort: "trackNo" as const, descending: false, query: "" };
+  const titles = async (backend: ReturnType<typeof createMockBackend>, filter?: NonNullable<Parameters<typeof backend.openView>[0]["filter"]>) => {
+    const view = await backend.openView(filter ? { ...collection, filter } : collection);
+    return (await backend.fetchRows(view.viewId, 0, view.len)).map((row) => row.id);
+  };
+
+  it("tags each track of a folder once, and Undo takes the tag off again", async () => {
+    const backend = createMockBackend({ trackCount: 60 });
+    const tree = await backend.playlistTree();
+    const folder = tree.find((n) => n.kind === "folder" && n.depth > 0) ?? tree.find((n) => n.kind === "folder")!;
+    const situation = (await backend.trackLookups()).myTagCategories[0]!;
+
+    const done = await backend.edits.tagNodeTracks(folder.id, { kind: "new", category: situation.id, name: "minimal" }, true);
+    expect(done.created).toBe(true);
+    expect(done.tag?.name).toBe("minimal");
+    expect(done.changed).toBe(done.tracks);
+    expect(done.tracks).toBeGreaterThan(0);
+    const minimal = done.tag!.id;
+    const tagged = await titles(backend, { tags: [{ any: false, picks: [{ id: minimal, not: false }] }] });
+    expect(tagged).toHaveLength(done.tracks);
+
+    // The same name again is the tag it made, and no track changes.
+    const again = await backend.edits.tagNodeTracks(folder.id, { kind: "new", category: situation.id, name: "minimal" }, true);
+    expect(again.created).toBe(false);
+    expect(again.tag?.id).toBe(minimal);
+    expect(again.changed).toBe(0);
+
+    await backend.edits.undoEdit();
+    await backend.edits.undoEdit();
+    expect(await titles(backend, { tags: [{ any: false, picks: [{ id: minimal, not: false }] }] })).toEqual([]);
+    // A tag that was made for the step stays, as the panel's own new tags do.
+    expect((await backend.trackLookups()).myTagCategories[0]!.tags.some((t) => t.id === minimal)).toBe(true);
+
+    await backend.edits.tagNodeTracks(folder.id, { kind: "existing", id: minimal }, true);
+    const off = await backend.edits.tagNodeTracks(folder.id, { kind: "existing", id: minimal }, false);
+    expect(off.changed).toBe(done.tracks);
+    await expect(backend.edits.tagNodeTracks(folder.id, { kind: "new", category: situation.id, name: "x" }, false)).rejects.toThrow();
+  });
+
+  it("narrows the list by a pick, by its opposite, and by any of two", async () => {
+    const backend = createMockBackend({ trackCount: 40 });
+    const [peak, warmUp] = (await backend.trackLookups()).myTagCategories[0]!.tags;
+    const everything = await titles(backend);
+    const has = await titles(backend, { tags: [{ any: false, picks: [{ id: peak!.id, not: false }] }] });
+    const lacks = await titles(backend, { tags: [{ any: false, picks: [{ id: peak!.id, not: true }] }] });
+    expect(has.length).toBeGreaterThan(0);
+    // `!tag` is every track the tag does not narrow to, and the two cover the list.
+    expect(has.length + lacks.length).toBe(everything.length);
+    expect(lacks.filter((id) => has.includes(id))).toEqual([]);
+
+    // One column with two picks: every pick, or any one of them.
+    const both = [{ id: peak!.id, not: false }, { id: warmUp!.id, not: false }];
+    expect(await titles(backend, { tags: [{ any: false, picks: both }] })).toEqual([]);
+    expect(await titles(backend, { tags: [{ any: true, picks: both }] })).toEqual(has);
+    // Two columns combine with AND.
+    const twice = await titles(backend, {
+      tags: [{ any: false, picks: [{ id: peak!.id, not: false }] }, { any: false, picks: [{ id: warmUp!.id, not: true }] }],
+    });
+    expect(twice).toEqual(has);
+  });
+});

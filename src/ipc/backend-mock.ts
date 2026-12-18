@@ -19,7 +19,7 @@ import type {
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
-  StemsProgress, StemsReport, StickStems,
+  StemsProgress, StemsReport, StickStems, TagChoice, TaggedTracks,
 } from "./types";
 import { TREE_ROOT } from "./types";
 import { applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
@@ -107,9 +107,11 @@ function makeColors(count: number): Uint8Array {
  * Whole BPMs at ±0% match by rounded bucket; a tolerance widens each picked
  * BPM into a band, or with `All` picked, a band around the master player —
  * and with no master player the BPM column matches everything. The other
- * columns are sets, and every ticked column has to agree.
+ * columns are sets, and every ticked column has to agree. A My Tag column
+ * asks of each pick whether the track has the tag, turned round for `!tag`,
+ * and wants every answer or any one of them.
  */
-function passesFilter(row: RowDto, color: number, filter: TrackFilter): boolean {
+function passesFilter(row: RowDto, color: number, filter: TrackFilter, tags: readonly string[] = []): boolean {
   if (filter.bpm) {
     const { values, tolerancePct, masterBpmX100 } = filter.bpm;
     const within = (centre: number) =>
@@ -127,6 +129,10 @@ function passesFilter(row: RowDto, color: number, filter: TrackFilter): boolean 
   if (filter.keys && !filter.keys.includes(row.key)) return false;
   if (filter.ratings && !filter.ratings.includes(row.rating)) return false;
   if (filter.colors && !filter.colors.includes(COLOR_NAMES[color - 1] ?? "")) return false;
+  for (const column of filter.tags ?? []) {
+    const passes = (pick: { id: string; not: boolean }) => tags.includes(pick.id) !== pick.not;
+    if (!(column.any ? column.picks.some(passes) : column.picks.every(passes))) return false;
+  }
   return true;
 }
 
@@ -698,6 +704,37 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       undo: () => { for (const step of [...steps].reverse()) step.undo(); },
       redo: () => { for (const step of steps) step.redo(); },
     });
+  };
+
+  /** One My Tag put on a track or taken off it, as `recordTrackEdits` runs it. */
+  const putTag = (tag: string, on: boolean) => (track: string) => {
+    const row = all.find((r) => r.id === track);
+    const detail = row ? detailsOf(row) : undefined;
+    const before = [...(detail?.myTags ?? [])];
+    const after = on
+      ? (before.includes(tag) ? before : [...before, tag])
+      : before.filter((t) => t !== tag);
+    const apply = (value: readonly string[]) => { if (detail) detail.myTags = [...value]; };
+    apply(after);
+    return { undo: () => apply(before), redo: () => apply(after) };
+  };
+
+  /**
+   * The tracks a playlist, an intelligent playlist or a folder holds, each
+   * once: a folder's from every playlist below it at any depth.
+   */
+  const nodeTrackIds = (playlist: string): string[] => {
+    const at = tree.findIndex((node) => node.id === playlist);
+    const node = tree[at];
+    if (!node) throw new Error("That playlist is no longer in the library.");
+    if (node.kind !== "folder") return [...new Set(membersOf(playlist))];
+    const found = new Set<string>();
+    for (let i = at + 1; i < tree.length && (tree[i]?.depth ?? 0) > node.depth; i += 1) {
+      const below = tree[i];
+      if (below?.kind !== "playlist" && below?.kind !== "smartPlaylist") continue;
+      for (const id of membersOf(below.id)) found.add(id);
+    }
+    return [...found];
   };
 
   /**
@@ -1353,18 +1390,38 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       apply(tags);
       return recordEdit({ label: "Track Edit", undo: () => apply(before), redo: () => apply(tags) });
     },
-    putMyTag: (tracks, tag, on) =>
-      recordTrackEdits(tracks, (track) => {
+    putMyTag: (tracks, tag, on) => recordTrackEdits(tracks, putTag(tag, on)),
+    tagNodeTracks: async (playlist: string, choice: TagChoice, on: boolean): Promise<TaggedTracks> => {
+      if (!on && choice.kind === "new") throw new Error("Only a tag the library has can be taken off.");
+      const tracks = nodeTrackIds(playlist);
+      if (tracks.length === 0) return { history: historyState(), tag: null, tracks: 0, changed: 0, created: false };
+      let created = false;
+      let tag: { id: string; name: string } | undefined;
+      if (choice.kind === "existing") {
+        tag = myTagCategories.flatMap((c) => c.tags).find((t) => t.id === choice.id);
+        if (!tag) throw new Error(`no My Tag ${choice.id}`);
+      } else {
+        const into = myTagCategories.find((c) => c.id === choice.category);
+        if (!into) throw new Error(`no My Tag category ${choice.category}`);
+        const name = choice.name.trim();
+        if (name === "") throw new Error("a My Tag needs a name");
+        tag = into.tags.find((t) => t.name === name);
+        if (!tag) {
+          if (into.tags.length >= MY_TAG_LIMIT) throw new Error(`a My Tag category holds at most ${MY_TAG_LIMIT} tags`);
+          tag = { id: `t-new-${(nextMyTag += 1)}`, name };
+          into.tags.push(tag);
+          created = true;
+        }
+      }
+      const tagId = tag.id;
+      const has = (track: string) => {
         const row = all.find((r) => r.id === track);
-        const detail = row ? detailsOf(row) : undefined;
-        const before = [...(detail?.myTags ?? [])];
-        const after = on
-          ? (before.includes(tag) ? before : [...before, tag])
-          : before.filter((t) => t !== tag);
-        const apply = (value: readonly string[]) => { if (detail) detail.myTags = [...value]; };
-        apply(after);
-        return { undo: () => apply(before), redo: () => apply(after) };
-      }),
+        return row ? detailsOf(row).myTags.includes(tagId) : false;
+      };
+      const changed = tracks.filter((track) => has(track) !== on).length;
+      const history = await recordTrackEdits(tracks, putTag(tagId, on));
+      return { history, tag: { ...tag }, tracks: tracks.length, changed, created };
+    },
     // The mock keeps no comment text for My Tags (#605); the run is still a
     // step of history, as the real backend's is.
     writeMyTagComments: () => recordEdit({ label: "Track Edit", undo: () => {}, redo: () => {} }),
@@ -2129,7 +2186,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       if (filter) {
         candidates = candidates.filter((i) => {
           const row = all[i];
-          return row ? passesFilter(row, colors[i] ?? 0, filter) : false;
+          return row ? passesFilter(row, colors[i] ?? 0, filter, detailsOf(row).myTags) : false;
         });
       }
 
@@ -2405,6 +2462,9 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     onStemsAuto: () => () => {},
     // No players in a browser either: nobody to tag a track.
     setPlayerTagPlaylist: () => Promise.resolve(),
+    // Nothing in a browser opens the lists over LINK, and the lists here
+    // open in the order they were seeded in.
+    setNewestFirstPlaylists: () => Promise.resolve(),
 
     // No windows in a browser: the shell draws the manager over itself.
     openReportWindow: () => wait(false),

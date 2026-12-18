@@ -675,6 +675,16 @@ export interface Backend {
   setPlayerTagPlaylist(playlist: string | null): Promise<void>;
 
   /**
+   * The intelligent playlists listed newest first, by id; none for no list.
+   * The window sends its preference at start and whenever it changes, since
+   * the choice is kept there. An intelligent playlist's rule says which
+   * tracks are in, never in which order: a playlist marked here is listed by
+   * the day its tracks were added, the newest on top, in the browser and over
+   * LINK.
+   */
+  setNewestFirstPlaylists(playlists: readonly string[]): Promise<void>;
+
+  /**
    * rekordbox's reference browse categories and sort options: what a
    * fresh export writes when the Preferences window has not changed them.
    */
@@ -2264,6 +2274,15 @@ export interface Edits {
    */
   createMyTag(category: string): Promise<{ id: string; name: string }>;
   /**
+   * Puts a My Tag on every track of a playlist, an intelligent playlist or a
+   * folder (the playlists below it, at any depth), or takes it off, as one
+   * step of history. The tracks are tagged as they are now: one that joins
+   * the list later is not. A tag that is new is made first, and stays when
+   * the step is undone; a tag of that name in the category is used as it is.
+   * `comments` as for `putMyTag`.
+   */
+  tagNodeTracks(playlist: string, tag: TagChoice, on: boolean, comments?: boolean): Promise<TaggedTracks>;
+  /**
    * Renames a My Tag or a category. Refused with "An item with the same
    * name already exists!" when another under the same parent has it.
    */
@@ -2474,6 +2493,25 @@ export interface SelectionDetails {
   mixed: (keyof TrackDetails | "artwork")[];
 }
 
+/** Which My Tag a whole list is tagged with. */
+export type TagChoice =
+  | { kind: "existing"; id: string }
+  /** Made first, under `name` at the end of the category with this id. */
+  | { kind: "new"; category: string; name: string };
+
+/** What tagging a whole list did. */
+export interface TaggedTracks {
+  history: EditHistoryState;
+  /** The tag, as it is named; `null` when the list held no track. */
+  tag: { id: string; name: string } | null;
+  /** The tracks the list holds, each counted once. */
+  tracks: number;
+  /** The tracks whose My Tags changed: the others had the tag already, or lacked it. */
+  changed: number;
+  /** Whether this made the tag. */
+  created: boolean;
+}
+
 export interface TrackLookups {
   keys: string[];
   genres: string[];
@@ -2503,6 +2541,17 @@ export interface BpmFilter {
 }
 
 /**
+ * One My Tag column of the track filter bar: the picked tags, by id (two tags
+ * can share a name). A pick is a yes or a no about one tag: `not` keeps the
+ * tracks that do not carry it. `any` is the column's OR: a track passing any
+ * pick; without it, every pick.
+ */
+export interface TagFilter {
+  any: boolean;
+  picks: { id: string; not: boolean }[];
+}
+
+/**
  * The track filter bar's picks: one entry per ticked column, combined with
  * AND. Keys and colours travel by name, which is what the bar shows.
  */
@@ -2511,6 +2560,8 @@ export interface TrackFilter {
   keys?: string[];
   ratings?: number[];
   colors?: string[];
+  /** One entry per My Tag column with picks, combined with AND like the rest. */
+  tags?: TagFilter[];
 }
 
 /** A value the bar can offer, with how many tracks of the list carry it. */
@@ -2519,7 +2570,11 @@ export interface Counted<T> {
   count: number;
 }
 
-/** A My Tag category and the tags under it, by name. Drawn, not filtered on. */
+/**
+ * A My Tag category and the tags under it, by name. The bar draws its tag
+ * columns from `TrackLookups.myTagCategories` instead, which carries the ids
+ * the filter works with.
+ */
 export interface TagCategory {
   name: string;
   tags: string[];

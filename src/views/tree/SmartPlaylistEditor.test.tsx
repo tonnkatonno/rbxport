@@ -577,3 +577,31 @@ describe("a Color condition", () => {
     expect(rule.conditions[0]?.left).toBe("Pink");
   });
 });
+
+// The row that is this app's own: the order of the list, which a rule cannot say.
+describe("List the newest tracks first", () => {
+  const box = () => byLabel("List the newest tracks first") as HTMLInputElement | null;
+  const rule: SmartRule = { logic: "all", conditions: [{ property: "myTag", operator: "9", left: "11", right: "", unit: "" }] };
+
+  it("is not there unless the caller keeps the choice, and then the rule is saved alone", () => {
+    open({ rule });
+    expect(box()).toBeNull();
+    act(() => button("OK").click());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0]).toHaveLength(2);
+  });
+
+  it("opens as the list is, and saves the choice with the rule", () => {
+    open({ rule, newestFirst: true });
+    expect(box()?.checked).toBe(true);
+    act(() => box()?.click());
+    expect(box()?.checked).toBe(false);
+    act(() => button("OK").click());
+    expect(onSave).toHaveBeenLastCalledWith("Untitled Intelligent List", rule, false);
+
+    // A fresh editor, not the same one given another prop.
+    act(() => root.render(null));
+    open({ rule, newestFirst: false });
+    expect(box()?.checked).toBe(false);
+  });
+});

@@ -8,14 +8,18 @@
  * `FilterState`; what they do to the list is Rust's (`ViewSpec.filter`), and
  * the values on offer arrive from `filterValues`. Nothing here reads a row.
  *
- * The tag columns are drawn and inert: the library's tag memberships are not
- * read (see `Library::my_tags` in `rbl-index`), so their tick boxes and
- * AND / OR switch change nothing but themselves.
+ * The tag columns work like the others, with two additions. A chip is
+ * clicked through three states — off, the tracks must have the tag, the
+ * tracks must lack it (drawn `!tag`) — and each column's AND / OR says
+ * whether a track passes every pick or any of them. Clicking a chip in a
+ * column that is not ticked ticks it. The columns are the library's My Tag
+ * categories, drawn from `TrackLookups` since the filter works on the tags'
+ * ids.
  */
 import { memo, useMemo, type MouseEvent } from "react";
-import type { FilterValues } from "@/ipc/types";
+import type { FilterValues, TrackLookups } from "@/ipc/types";
 import {
-  COLOR_NAMES, RATINGS, TAG_COLUMNS, TOLERANCES, EMPTY_FILTER, pick,
+  COLOR_NAMES, RATINGS, TAG_COLUMNS, TOLERANCES, EMPTY_FILTER, EMPTY_TAG_COLUMN, cycleTag, pick, tagState, withTagColumn,
   type FilterState, type PickedColumn, type TagColumn,
 } from "@/lib/trackFilter";
 import { TickIcon } from "@/components/icons";
@@ -29,7 +33,11 @@ export interface TrackFilterProps {
   values: FilterValues | null;
   /** The master player's BPM x100, or `null` when no deck is loaded. */
   masterBpmX100: number | null;
+  /** The library's My Tags by category, which the tag columns are drawn from. */
+  myTags?: TrackLookups["myTagCategories"];
 }
+
+const NO_TAGS: TrackLookups["myTagCategories"] = [];
 
 /** Cmd on a Mac, Ctrl elsewhere: the pick-several modifier. */
 function toggling(event: MouseEvent): boolean {
@@ -127,21 +135,18 @@ const Stars = memo(function Stars({ stars }: { stars: number }) {
   );
 });
 
-export function TrackFilter({ state, onChange, values, masterBpmX100 }: TrackFilterProps) {
+export function TrackFilter({ state, onChange, values, masterBpmX100, myTags = NO_TAGS }: TrackFilterProps) {
   // Value lists, not rows: at most a few hundred entries, mapped once per
   // answer rather than per render.
   const bpms = useMemo(() => values?.bpms.map((c) => c.value) ?? [], [values]);
   const keys = useMemo(() => values?.keys.map((c) => c.value) ?? [], [values]);
-  const categories = values?.tags ?? [];
+  const categories = myTags;
   // A tolerance needs something to centre on: a picked BPM, or the master
   // player. With neither the list is greyed, as the capture's is when no deck
   // is loaded.
   const noCentre = state.bpm.values.length === 0 && (masterBpmX100 === null || masterBpmX100 <= 0);
 
-  const setTag = (at: number, patch: Partial<TagColumn>) => {
-    const tags = state.tags.map((tag, i) => (i === at ? { ...tag, ...patch } : tag));
-    onChange({ ...state, tags });
-  };
+  const setTag = (at: number, patch: Partial<TagColumn>) => onChange(withTagColumn(state, at, patch));
 
   return (
     <div className={styles.bar} data-testid="track-filter" role="region" aria-label="Track Filter">
@@ -254,7 +259,7 @@ export function TrackFilter({ state, onChange, values, masterBpmX100 }: TrackFil
 
         {Array.from({ length: Math.max(TAG_COLUMNS, categories.length) }, (_, at) => {
           const category = categories[at];
-          const tag = state.tags[at] ?? { enabled: false, any: false };
+          const tag = state.tags[at] ?? EMPTY_TAG_COLUMN;
           return (
             <div className={styles.tagCol} key={at} data-testid="filter-tag-column">
               <div className={styles.head}>
@@ -270,6 +275,8 @@ export function TrackFilter({ state, onChange, values, masterBpmX100 }: TrackFil
                   type="button"
                   className={styles.and}
                   data-on={!tag.any || undefined}
+                  aria-pressed={!tag.any}
+                  title="A track needs every picked tag"
                   onClick={() => setTag(at, { any: false })}
                 >
                   AND
@@ -278,17 +285,32 @@ export function TrackFilter({ state, onChange, values, masterBpmX100 }: TrackFil
                   type="button"
                   className={styles.or}
                   data-on={tag.any || undefined}
+                  aria-pressed={tag.any}
+                  title="A track needs any one of the picked tags"
                   onClick={() => setTag(at, { any: true })}
                 >
                   OR
                 </button>
               </div>
-              <div className={`${styles.list} ${styles.tagList}`} role="listbox" aria-disabled>
-                {category?.tags.map((name) => (
-                  <div key={name} className={styles.chip} role="option" aria-selected={false}>
-                    {name}
-                  </div>
-                ))}
+              <div className={`${styles.list} ${styles.tagList}`} role="listbox" aria-multiselectable>
+                {category?.tags.map((entry) => {
+                  const chip = tagState(tag, entry.id);
+                  return (
+                    <div
+                      key={entry.id}
+                      className={styles.chip}
+                      role="option"
+                      aria-selected={chip !== "off"}
+                      aria-label={chip === "not" ? `not ${entry.name}` : entry.name}
+                      data-state={chip}
+                      title={`${entry.name}. Click: the track has this tag. Again: it does not have it. Again: off.`}
+                      onClick={() => setTag(at, { enabled: true, picks: cycleTag(tag.picks, entry.id) })}
+                    >
+                      {chip === "not" ? "!" : ""}
+                      {entry.name}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           );

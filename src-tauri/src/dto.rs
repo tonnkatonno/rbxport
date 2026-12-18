@@ -649,10 +649,31 @@ pub struct BpmFilterDto {
     pub master_bpm_x100: Option<u32>,
 }
 
+/// One pick in a My Tag column: a tag by its `djmdMyTag.ID`, or `!tag`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagPickDto {
+    pub id: String,
+    #[serde(default)]
+    pub not: bool,
+}
+
+/// One ticked My Tag column of the bar: its AND / OR switch and its picks.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagFilterDto {
+    /// `true` is OR, any pick will do; `false` is AND, every pick is needed.
+    #[serde(default)]
+    pub any: bool,
+    #[serde(default)]
+    pub picks: Vec<TagPickDto>,
+}
+
 /// One entry per column of the track filter bar; `None` is an unticked column.
 ///
 /// Keys and colours travel as names — what the bar shows — and are resolved
-/// to ids against the library on the way in.
+/// to ids against the library on the way in. My Tags travel as their ids,
+/// since two tags can share a name.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrackFilterDto {
@@ -664,6 +685,8 @@ pub struct TrackFilterDto {
     pub ratings: Option<Vec<u8>>,
     #[serde(default)]
     pub colors: Option<Vec<String>>,
+    #[serde(default)]
+    pub tags: Option<Vec<TagFilterDto>>,
 }
 
 /// A value the filter bar can offer, and how many tracks of the list carry it.

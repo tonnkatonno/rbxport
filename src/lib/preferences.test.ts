@@ -62,6 +62,13 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ djSystem: { playerTagPlaylist: 12 } }).djSystem.playerTagPlaylist).toBeNull();
     expect(sanitisePreferences({ djSystem: { playerTagPlaylist: "900000" } }).djSystem.playerTagPlaylist).toBe("900000");
   });
+  it("lists no playlist newest first unless one was made so, and keeps each id once", () => {
+    expect(DEFAULT_PREFERENCES.djSystem.newestFirstPlaylists).toEqual([]);
+    expect(sanitisePreferences({ djSystem: {} }).djSystem.newestFirstPlaylists).toEqual([]);
+    expect(sanitisePreferences({ djSystem: { newestFirstPlaylists: "900000" } }).djSystem.newestFirstPlaylists).toEqual([]);
+    expect(sanitisePreferences({ djSystem: { newestFirstPlaylists: ["900000", "", 12, "900001", "900000"] } }).djSystem.newestFirstPlaylists)
+      .toEqual(["900000", "900001"]);
+  });
   it("leaves automatic analysis off unless it is explicitly enabled", () => {
     expect(DEFAULT_PREFERENCES.analysis.auto).toBe(false);
     expect(sanitisePreferences({ analysis: {} }).analysis.auto).toBe(false);

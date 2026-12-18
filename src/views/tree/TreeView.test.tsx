@@ -344,3 +344,52 @@ describe("TreeView drags near the pane's edge", () => {
     expect(onMoveNode).toHaveBeenLastCalledWith(moved, TREE_ROOT, 2);
   });
 });
+
+describe("TreeView rows of this app's own", () => {
+  const folder: TreeNode = { id: "900010", name: "Ro-mini", kind: "folder", depth: 0, childCount: 2 };
+  const list: TreeNode = { id: "900011", name: "Set", kind: "playlist", depth: 1, childCount: 1 };
+  const openMenu = (kind: string, name: string) => {
+    const target = [...host.querySelectorAll(`[data-kind='${kind}']`)].find((element) => element.textContent?.includes(name));
+    act(() => { target?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 8, clientY: 8 })); });
+  };
+  const row = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((item) => item.textContent?.includes(label));
+
+  it("tags and untags the tracks of a folder, and makes the newest list under it", () => {
+    const tagged = vi.fn();
+    const made = vi.fn();
+    act(() => root.render(<TreeView nodes={[folder, list]} selectedId={folder.id} onSelect={() => {}}
+      onTagTracks={tagged} onCreateNewestPlaylist={made} />));
+    openMenu("folder", "Ro-mini");
+    act(() => row("Add My Tag to All Tracks")?.click());
+    expect(tagged).toHaveBeenLastCalledWith(folder, true);
+    openMenu("folder", "Ro-mini");
+    act(() => row("Remove My Tag from All Tracks")?.click());
+    expect(tagged).toHaveBeenLastCalledWith(folder, false);
+    openMenu("folder", "Ro-mini");
+    act(() => row("Create Newest Tracks Playlist")?.click());
+    expect(made).toHaveBeenCalledWith(folder);
+  });
+
+  it("offers the same over a playlist, and leaves rekordbox's menu alone where nothing takes them", () => {
+    const tagged = vi.fn();
+    act(() => root.render(<TreeView nodes={[folder, list]} selectedId={list.id} onSelect={() => {}} onTagTracks={tagged} />));
+    openMenu("playlist", "Set");
+    act(() => row("Add My Tag to All Tracks")?.click());
+    expect(tagged).toHaveBeenCalledWith(list, true);
+
+    act(() => root.render(<TreeView nodes={[folder, list]} selectedId={list.id} onSelect={() => {}} />));
+    openMenu("playlist", "Set");
+    expect(row("Add To Shortcut")).toBeDefined();
+    expect(row("Add My Tag to All Tracks")).toBeUndefined();
+    expect(row("Create Newest Tracks Playlist")).toBeUndefined();
+  });
+
+  it("offers none of them while the library is read-only", () => {
+    act(() => root.render(<TreeView nodes={[folder, list]} selectedId={list.id} onSelect={() => {}} readOnly
+      onTagTracks={() => {}} onCreateNewestPlaylist={() => {}} />));
+    openMenu("playlist", "Set");
+    expect(row("Add My Tag to All Tracks")).toBeUndefined();
+    expect(row("Create Newest Tracks Playlist")).toBeUndefined();
+  });
+});

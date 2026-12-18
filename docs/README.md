@@ -25,6 +25,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [Backups](user/backups.md): backup contents, storage, and restoration.
 - [Waveform scrubbing](user/waveform-scrubbing.md): drag behavior and its audio filter.
 - [Tag into a playlist from a player](user/link-tag-playlist.md): experimental, the TAG TRACK/REMOVE button of a linked player also fills a playlist.
+- [My Tag on a folder, the tag filter and newest tracks](user/newest-tracks-and-my-tags.md): tag every track of a folder, filter by tags with AND / OR / NOT, and a newest-first intelligent playlist.
 - [AppleScript](user/applescript.md): macOS automation, objects, commands, and examples.
 - [Nix](user/nix.md): installing, running, developing, and removing the flake.
 - [FAQ](user/faq.md): what RBXport is for, and why DJ controllers are not registered or mapped.

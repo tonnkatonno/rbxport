@@ -468,6 +468,13 @@ export interface TreeViewProps {
    */
   tagPlaylistId?: string | null;
   onTagFromPlayers?: (node: TreeNode) => void;
+  /**
+   * This app's own rows at the foot of the menu: a My Tag put on every track
+   * of a playlist or folder, or taken off them (`add` says which), and an
+   * intelligent playlist of the newest tracks made under a node.
+   */
+  onTagTracks?: (node: TreeNode, add: boolean) => void;
+  onCreateNewestPlaylist?: (parent: TreeNode) => void;
   /** The rail's shortcut buttons, what opens one, and what deletes one. */
   railShortcuts?: readonly { id: string; name: string; selected: boolean }[];
   onOpenShortcut?: (id: string) => void;
@@ -495,7 +502,7 @@ export const TreeView = memo(function TreeView({
   onExpand, showCounts = false, onOpenSync,
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
-  tagPlaylistId = null, onTagFromPlayers,
+  tagPlaylistId = null, onTagFromPlayers, onTagTracks, onCreateNewestPlaylist,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
   onEjectDevice, ejectingDeviceId, deviceBusy = false,
   onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport,
@@ -883,6 +890,7 @@ export const TreeView = memo(function TreeView({
             exportDevices,
             childrenOf(nodes, menu.node.kind === "collection" ? TREE_ROOT : menu.node.id).length > 0,
             onTagFromPlayers && !readOnly ? menu.node.id === tagPlaylistId : undefined,
+            (onTagTracks !== undefined || onCreateNewestPlaylist !== undefined) && !readOnly,
           )}
           label={menu.node.kind === "folder" ? "Folder" : menu.node.kind === "collection" ? "Playlists" : "Playlist"}
           context={{ inPlaylist: true, hasFile: true, readOnly }}
@@ -918,6 +926,15 @@ export const TreeView = memo(function TreeView({
                 break;
               case "tagFromPlayers":
                 onTagFromPlayers?.(menu.node);
+                break;
+              case "tagTracks":
+                onTagTracks?.(menu.node, true);
+                break;
+              case "untagTracks":
+                onTagTracks?.(menu.node, false);
+                break;
+              case "createNewestPlaylist":
+                onCreateNewestPlaylist?.(menu.node);
                 break;
               case "sortItems":
                 onSortItems?.(menu.node, searched);

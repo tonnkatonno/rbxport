@@ -68,6 +68,14 @@ pub trait Source: Send + Sync {
     fn today(&self) -> Date {
         Date::today()
     }
+    /// Whether the intelligent playlist with this `djmdPlaylist.ID` lists its
+    /// tracks newest first, by date added. A rule only says which tracks are
+    /// in; without this they come in the library's own order, which is the
+    /// order they were added in, oldest first. Other sorts a player asks for
+    /// are not affected.
+    fn newest_first(&self, _playlist: u64) -> bool {
+        false
+    }
     fn sorts(&self) -> Vec<Sort> {
         Sort::DEFAULTS.to_vec()
     }
@@ -823,11 +831,17 @@ impl IndexCatalog {
                     return Vec::new();
                 };
                 let rows = if playlists.is_smart(index) {
-                    library.source_rows_unlocked_on(
+                    let mut rows = library.source_rows_unlocked_on(
                         &playlists,
                         &TrackSource::SmartPlaylist(index),
                         today,
-                    )
+                    );
+                    if self.source.newest_first(u64::from(*id)) {
+                        // The browser's own Date Added rank: a day's tracks
+                        // come last-added first.
+                        library.sort_rows(&mut rows, SortColumn::DateAdded, true);
+                    }
+                    rows
                 } else {
                     playlists.members.get(index).cloned().unwrap_or_default()
                 };
@@ -2557,6 +2571,64 @@ mod tests {
             day: 9,
         };
         assert_eq!(ids(&c.list(&query)), [11, 12]);
+    }
+
+    /// A source that marks some intelligent playlists as newest first.
+    struct Newest {
+        library: Arc<Library>,
+        playlists: Vec<u64>,
+    }
+
+    impl Source for Newest {
+        fn library(&self) -> Option<Arc<Library>> {
+            Some(Arc::clone(&self.library))
+        }
+        fn newest_first(&self, playlist: u64) -> bool {
+            self.playlists.contains(&playlist)
+        }
+        fn share_root(&self) -> PathBuf {
+            PathBuf::from("/nonexistent")
+        }
+        fn details(&self, _id: &str) -> Option<rbl_db::details::TrackDetails> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_marked_smart_playlist_lists_the_newest_tracks_first() {
+        // Tracks 10, 11 and 12 were added 2025-03-04, 2026-01-09 and
+        // 2026-01-20; the rule admits all three, in library order.
+        let mut lib = library();
+        let rule = concat!(
+            "<NODE Id=\"1\" LogicalOperator=\"1\" AutomaticUpdate=\"1\">",
+            "<CONDITION PropertyName=\"bpm\" Operator=\"3\" ValueUnit=\"0\" ",
+            "ValueLeft=\"0\" ValueRight=\"\"/>",
+            "</NODE>"
+        );
+        let plain = add_smart_playlist_with_members(&mut lib, "Everything", &[], rule);
+        let marked = add_smart_playlist_with_members(&mut lib, "Newest", &[], rule);
+        let id = |index: usize| u32::try_from(lib.playlists().ids[index]).unwrap();
+        let (plain, marked) = (id(plain), id(marked));
+        let source = Newest { playlists: vec![u64::from(marked)], library: Arc::new(lib) };
+        let c = IndexCatalog::new(Arc::new(source), Played::default());
+        let list = |playlist, sort| {
+            c.list(&Query::Tracks { scope: TrackScope::Playlist(playlist), sort })
+        };
+
+        assert_eq!(ids(&list(plain, Sort::Default)), [10, 11, 12]);
+        let newest = list(marked, Sort::Default);
+        assert_eq!(ids(&newest), [12, 11, 10]);
+        // The player counts the list from its top.
+        assert_eq!(
+            newest,
+            vec![
+                Row::Track { id: 12, position: 1 },
+                Row::Track { id: 11, position: 2 },
+                Row::Track { id: 10, position: 3 },
+            ]
+        );
+        // A sort the player asks for is the player's: BPM runs low to high.
+        assert_eq!(ids(&list(marked, Sort::Bpm)), [11, 10, 12]);
     }
 
     #[test]

@@ -178,6 +178,34 @@ describe("treeMenu", () => {
     }
   });
 
+  it("adds this app's My Tag and newest-tracks rows at the foot of a menu only when asked", () => {
+    const labels = (rows: readonly MenuRow<unknown>[]) => entriesOf(rows).map((e) => e.label);
+    const own = ["Add My Tag to All Tracks", "Remove My Tag from All Tracks", "Create Newest Tracks Playlist"];
+    // rekordbox's menus are the default, row for row.
+    for (const kind of ["playlist", "smartPlaylist", "folder", "collection"] as const) {
+      expect(labels(treeMenu(kind)).filter((label) => own.includes(label))).toEqual([]);
+    }
+    // Over a playlist, an intelligent playlist and a folder: the three rows in a group of their own,
+    // after everything else.
+    for (const kind of ["playlist", "smartPlaylist", "folder"] as const) {
+      const rows = treeMenu(kind, [], true, undefined, true);
+      expect(labels(rows).slice(-3)).toEqual(own);
+      expect(entriesOf(rows).slice(-3).map((e) => e.action)).toEqual(["tagTracks", "untagTracks", "createNewestPlaylist"]);
+      expect(rows.at(-4)).toBe(SEPARATOR);
+    }
+    // After the player's TAG TRACK row where there is one.
+    expect(labels(treeMenu("playlist", [], true, false, true)).slice(-4)).toEqual(["Add Tracks Tagged on Players", ...own]);
+    // The Playlists heading holds no track to tag: it only makes the list.
+    const heading = treeMenu("collection", [], true, undefined, true);
+    expect(labels(heading).slice(-1)).toEqual(["Create Newest Tracks Playlist"]);
+    expect(labels(heading)).not.toContain("Add My Tag to All Tracks");
+    expect(heading.at(-2)).toBe(SEPARATOR);
+    // Nothing under it: no Sort Items, and the group still stands apart.
+    expect(labels(treeMenu("collection", [], false, undefined, true))).toEqual([
+      "Create New Playlist", "Create New Intelligent Playlist", "Create New Folder", "Create Newest Tracks Playlist",
+    ]);
+  });
+
   it("draws no cloud entry at all, rather than a greyed one", () => {
     const labels = entriesOf(treeMenu("playlist")).map((e) => e.label);
     expect(labels).not.toContain("Cloud Library Sync");

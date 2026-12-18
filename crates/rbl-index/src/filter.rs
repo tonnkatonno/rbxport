@@ -1,8 +1,11 @@
-//! The track filter: BPM, key, rating and colour, combined with AND.
+//! The track filter: BPM, key, rating, colour and My Tag, combined with AND.
 //!
 //! rekordbox's Track Filter drops down between the browser header and the
 //! column header. Each of its columns has a tick box; a ticked column narrows
 //! the list to the values picked in it, and every ticked column has to agree.
+//! A My Tag column is one per tag category: its picks are combined with the
+//! column's own AND / OR switch, and a pick can be turned round into "not this
+//! tag" (see [`TagFilter`]).
 //! The filter is part of [`ViewSpec`](crate::ViewSpec) so that Rust applies
 //! it in the same pass as the search, over the same columnar library — the
 //! frontend never sees more than a window of the result.
@@ -28,6 +31,32 @@ pub struct BpmFilter {
     pub master_bpm_x100: Option<u32>,
 }
 
+/// One pick in a My Tag column: a tag, or "not this tag".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TagPick {
+    /// The tag's `djmdMyTag.ID` as the index reads a track's tags
+    /// ([`crate::smart::my_tag_key`]).
+    pub key: i32,
+    /// `true` is `!tag`: a track passes it when it does *not* carry the tag.
+    pub not: bool,
+}
+
+/// What one My Tag column asks for.
+///
+/// Every pick is a yes/no question about one tag (`minimal`, or `!minimal`),
+/// and the column's switch says how the answers combine: AND needs every one
+/// to be yes, OR needs any one. A track with no tags at all therefore passes
+/// `!minimal` under either switch, and fails `minimal` under both. The
+/// negation is this app's own: rekordbox's Track Filter has the AND / OR
+/// switch and no "not", and `rbl_dbserver::filter`, its player side, is the
+/// same filter when no pick is negated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagFilter {
+    /// `true` is OR, any pick will do; `false` is AND, every pick is needed.
+    pub any: bool,
+    pub picks: Vec<TagPick>,
+}
+
 /// One filter per column. `None` is an unticked column: no constraint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackFilter {
@@ -39,6 +68,10 @@ pub struct TrackFilter {
     pub ratings: Option<Vec<u8>>,
     /// `djmdContent.ColorID`, 1 to 8 (see [`COLOR_NAMES`]).
     pub colors: Option<Vec<u8>>,
+    /// One entry per ticked My Tag column that has a pick; every entry has
+    /// to agree, as every other column does. A column with no pick holds no
+    /// entry: `All` is no constraint.
+    pub tags: Option<Vec<TagFilter>>,
 }
 
 /// The eight colour comments, indexed by `ColorID - 1`.
@@ -52,7 +85,11 @@ impl TrackFilter {
     /// Whether the filter constrains anything at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bpm.is_none() && self.keys.is_none() && self.ratings.is_none() && self.colors.is_none()
+        self.bpm.is_none()
+            && self.keys.is_none()
+            && self.ratings.is_none()
+            && self.colors.is_none()
+            && self.tags.as_deref().unwrap_or_default().iter().all(|column| column.picks.is_empty())
     }
 
     /// The filter in a shape the row loop can test without allocating.
@@ -92,7 +129,17 @@ impl TrackFilter {
                 BpmRule { ranges, whole: Vec::new(), any: false }
             }
         });
-        Compiled { bpm, keys, ratings, colors }
+        // A column with no pick is `All`: it is left out, not compiled into a
+        // rule that would match nothing (OR over no picks) or everything.
+        let tags = self
+            .tags
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|column| !column.picks.is_empty())
+            .map(|column| TagRule { any: column.any, picks: column.picks.clone() })
+            .collect();
+        Compiled { bpm, keys, ratings, colors, tags }
     }
 }
 
@@ -132,6 +179,27 @@ impl BpmRule {
     }
 }
 
+/// One My Tag column, ready for the row loop.
+#[derive(Debug, Clone)]
+struct TagRule {
+    any: bool,
+    picks: Vec<TagPick>,
+}
+
+impl TagRule {
+    /// Whether a track carrying these tags passes: each pick is the question
+    /// "does it have the tag?", turned round when the pick is `!tag`.
+    #[inline]
+    fn matches(&self, carried: &[i32]) -> bool {
+        let passes = |pick: &TagPick| carried.contains(&pick.key) != pick.not;
+        if self.any {
+            self.picks.iter().any(passes)
+        } else {
+            self.picks.iter().all(passes)
+        }
+    }
+}
+
 /// A [`TrackFilter`] with its lists turned into masks and sorted ids.
 #[derive(Debug, Clone)]
 pub(crate) struct Compiled {
@@ -139,6 +207,7 @@ pub(crate) struct Compiled {
     keys: Option<Vec<u32>>,
     ratings: Option<u8>,
     colors: Option<u16>,
+    tags: Vec<TagRule>,
 }
 
 impl Compiled {
@@ -169,6 +238,12 @@ impl Compiled {
                 return false;
             }
         }
+        if !self.tags.is_empty() {
+            let carried = lib.my_tag_keys(index);
+            if !self.tags.iter().all(|rule| rule.matches(carried)) {
+                return false;
+            }
+        }
         true
     }
 }
@@ -195,8 +270,8 @@ pub struct FilterValues {
     /// Key names present, in Camelot order; names the wheel does not know
     /// follow alphabetically. Tracks without a key are left out.
     pub keys: Vec<Counted<String>>,
-    /// The My Tag categories, for the bar's tag columns. Inert: the bar does
-    /// not filter on the tracks' tags (see [`Library::my_tags`]).
+    /// The My Tag categories by name. The bar's columns are drawn from the
+    /// library's own category list, which carries the ids a pick needs.
     pub tags: Vec<TagCategory>,
 }
 
