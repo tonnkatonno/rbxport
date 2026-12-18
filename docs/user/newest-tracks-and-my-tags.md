@@ -59,8 +59,9 @@ list that is open, with the search applied.
 Right-click **Playlists**, a folder or a playlist and choose **Create Newest
 Tracks Playlist**. The intelligent playlist editor opens with the name
 `Newest`, the rule **My Tag does not contain** `minimal` (when the library has
-a tag of that name; otherwise pick the tag to leave out, or change the rule),
-and **List the newest tracks first** ticked. Press OK. The list is made in the
+a tag of that name; otherwise pick the tag to leave out, or change the rule)
+and **Time > 10** (seconds), and **List the newest tracks first** ticked.
+Press OK. The list is made in the
 [extras folder](extras-folder.md), wherever you clicked; a second list of the
 same name is not made there. You do not have to do this by hand: at start RBX
 makes the list in `extras` when there is none, and moves one you made before
@@ -69,6 +70,13 @@ into it (switch in Preferences › Link).
 - It is an ordinary intelligent playlist, so it stays current by itself: a
   track you add or tag changes its place in the list the next time it opens,
   and nothing has to be rebuilt.
+- **Time > 10** leaves out the tracks of ten seconds or less. The double-drop
+  searcher puts one-second silent marker tracks in the library (`DUPLA 33%`,
+  `vege`) for the lists on the players; they are brand new the day they are
+  made, so without this rule they would head a list that is newest first. A
+  Newest list made before this rule existed gets the condition added at the
+  next start, when its rule is still the first one (just the My Tag
+  condition); a rule you changed is left as it is.
 - Newest is by **Date Added**, the day the track came into the library; the
   tracks added on the same day show the last one on top. Release Date is not
   used because most tracks have none.

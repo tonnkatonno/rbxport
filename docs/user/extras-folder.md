@@ -19,6 +19,9 @@ the lists of a set). Keeping them there leaves your own tree tidy.
   - A list called Newest that is already in `extras` is left as it is.
   - If the library has no My Tag called `minimal` yet, the list is made without
     it and holds every track; edit its rule once you have tagged them.
+  - The list leaves out tracks of ten seconds or less (the searcher's marker
+    tracks, which would otherwise head a list that is newest first); see
+    [the newest tracks list](newest-tracks-and-my-tags.md).
   - Nothing is made in a library that is read-only (rekordbox is running, or
     Library Protection is on) or has no tracks.
   - Turn it off in **Preferences › Link › Keep a Newest list in the extras

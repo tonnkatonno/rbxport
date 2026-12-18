@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { TREE_ROOT, type Backend, type TreeNode } from "@/ipc/types";
-import { EXTRAS_FOLDER, NEWEST_LIST, ensureExtras, findExtras, findInExtras, keepNewestList, newestRule } from "./extras";
+import { TREE_ROOT, type Backend, type SmartRule, type TreeNode } from "@/ipc/types";
+import { EXTRAS_FOLDER, NEWEST_LIST, NOT_SHORT, ensureExtras, findExtras, findInExtras, isOldNewestRule, keepNewestList, newestRule } from "./extras";
 
 const node = (id: string, name: string, kind: TreeNode["kind"], depth: number): TreeNode => ({ id, name, kind, depth });
 
@@ -79,11 +79,17 @@ describe("ensureExtras", () => {
   });
 });
 
+/** What Create Newest Tracks Playlist made before it left out the short tracks. */
+const OLD_RULE: SmartRule = { logic: "all", conditions: [{ property: "myTag", operator: "9", left: "7", right: "", unit: "" }] };
+
 describe("newestRule", () => {
-  it("leaves out the tag when there is one", () => {
+  it("leaves out the tag when there is one, and the tracks of ten seconds or less", () => {
     expect(newestRule("7")).toEqual({
       logic: "all",
-      conditions: [{ property: "myTag", operator: "9", left: "7", right: "", unit: "" }],
+      conditions: [
+        { property: "myTag", operator: "9", left: "7", right: "", unit: "" },
+        { property: "duration", operator: "3", left: "10", right: "", unit: "" },
+      ],
     });
   });
 
@@ -91,8 +97,22 @@ describe("newestRule", () => {
     // A rule with no conditions admits nothing; "after 1970" admits what was ever added.
     expect(newestRule(undefined)).toEqual({
       logic: "all",
-      conditions: [{ property: "stockDate", operator: "3", left: "1970-01-01", right: "", unit: "" }],
+      conditions: [
+        { property: "stockDate", operator: "3", left: "1970-01-01", right: "", unit: "" },
+        NOT_SHORT,
+      ],
     });
+  });
+});
+
+describe("isOldNewestRule", () => {
+  it("knows the rule of the first Create Newest Tracks Playlist, and nothing that was changed", () => {
+    expect(isOldNewestRule(OLD_RULE)).toBe(true);
+    expect(isOldNewestRule(newestRule("7"))).toBe(false);
+    expect(isOldNewestRule({ ...OLD_RULE, logic: "any" })).toBe(false);
+    expect(isOldNewestRule({ logic: "all", conditions: [] })).toBe(false);
+    expect(isOldNewestRule({ logic: "all", conditions: [{ ...OLD_RULE.conditions[0]!, operator: "8" }] })).toBe(false);
+    expect(isOldNewestRule({ logic: "all", conditions: [{ property: "artist", operator: "9", left: "x", right: "", unit: "" }] })).toBe(false);
   });
 });
 
@@ -102,7 +122,7 @@ describe("keepNewestList", () => {
    * goes last of the top level, a smart playlist last of its folder, a move
    * to index 0 puts a node first of its new folder.
    */
-  function fake(start: TreeNode[], tags: { id: string; name: string }[] | "fails" = []) {
+  function fake(start: TreeNode[], tags: { id: string; name: string }[] | "fails" = [], rules: Record<string, SmartRule> = {}) {
     let tree = start;
     let next = 100;
     const depthOf = (parent: string) => (parent === TREE_ROOT ? 1 : (tree.find((n) => n.id === parent)?.depth ?? 0) + 1);
@@ -138,23 +158,51 @@ describe("keepNewestList", () => {
       place(tree.find((n) => n.id === id)!, parent, index === 0);
       return Promise.resolve({} as never);
     });
+    const setSmartRule = vi.fn((playlist: string, rule: SmartRule) => {
+      rules[playlist] = rule;
+      return Promise.resolve(1);
+    });
     const backend = {
       playlistTree: () => Promise.resolve(tree),
       trackLookups: () => (tags === "fails"
         ? Promise.reject(new Error("no tags"))
         : Promise.resolve({ myTagCategories: [{ id: "c1", name: "Genre", tags: tags.map((t) => ({ ...t, order: 0 })) }] } as never)),
-      edits: { createFolder, createSmartPlaylist, movePlaylist },
-    } as unknown as Pick<Backend, "playlistTree" | "trackLookups" | "edits">;
-    return { backend, createFolder, createSmartPlaylist, movePlaylist, names: () => tree.slice(2).map((n) => `${"  ".repeat(n.depth - 1)}${n.name}`) };
+      smartRule: (id: string) => (rules[id] === undefined ? Promise.reject(new Error("no such rule")) : Promise.resolve(rules[id])),
+      edits: { createFolder, createSmartPlaylist, movePlaylist, setSmartRule },
+    } as unknown as Pick<Backend, "playlistTree" | "trackLookups" | "smartRule" | "edits">;
+    return { backend, createFolder, createSmartPlaylist, movePlaylist, setSmartRule, rules, names: () => tree.slice(2).map((n) => `${"  ".repeat(n.depth - 1)}${n.name}`) };
   }
 
-  it("does nothing when extras already has a list called Newest, of any kind", async () => {
+  it("does nothing when extras already has a list called Newest, of any kind, with a rule of its own", async () => {
     for (const kind of ["smartPlaylist", "playlist"] as const) {
-      const f = fake([...HEAD, node("2", "extras", "folder", 1), node("3", "newest", kind, 2)]);
+      const f = fake([...HEAD, node("2", "extras", "folder", 1), node("3", "newest", kind, 2)], [], { "3": newestRule("7") });
       expect(await keepNewestList(f.backend, [])).toEqual({ kind: "present" });
       expect(f.createFolder).not.toHaveBeenCalled();
       expect(f.createSmartPlaylist).not.toHaveBeenCalled();
       expect(f.movePlaylist).not.toHaveBeenCalled();
+      expect(f.setSmartRule).not.toHaveBeenCalled();
+    }
+  });
+
+  it("leaves out the short tracks of a Newest in extras that still has the first rule", async () => {
+    const f = fake([...HEAD, node("2", "extras", "folder", 1), node("3", "Newest", "smartPlaylist", 2)], [], { "3": OLD_RULE });
+    const outcome = await keepNewestList(f.backend, ["3"]);
+    expect(outcome).toEqual({ kind: "updated", id: "3", said: "Newest now leaves out tracks of 10 seconds or less." });
+    expect(f.setSmartRule).toHaveBeenCalledWith("3", { logic: "all", conditions: [...OLD_RULE.conditions, NOT_SHORT] });
+    // The next start finds it done.
+    expect(await keepNewestList(f.backend, ["3"])).toEqual({ kind: "present" });
+    expect(f.setSmartRule).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not touch a Newest whose rule was changed, or whose rule cannot be read", async () => {
+    for (const rules of [
+      { "3": { logic: "any", conditions: OLD_RULE.conditions } as SmartRule },
+      { "3": { logic: "all", conditions: [{ ...OLD_RULE.conditions[0]!, operator: "8" }] } as SmartRule },
+      {},
+    ]) {
+      const f = fake([...HEAD, node("2", "extras", "folder", 1), node("3", "Newest", "smartPlaylist", 2)], [], rules);
+      expect(await keepNewestList(f.backend, ["3"])).toEqual({ kind: "present" });
+      expect(f.setSmartRule).not.toHaveBeenCalled();
     }
   });
 
@@ -190,11 +238,22 @@ describe("keepNewestList", () => {
   });
 
   it("moves in the Newest list that was made earlier and listed newest first, not making a second", async () => {
-    const f = fake([...HEAD, node("1", "Mix", "playlist", 1), node("5", "Newest", "smartPlaylist", 1)]);
+    const f = fake([...HEAD, node("1", "Mix", "playlist", 1), node("5", "Newest", "smartPlaylist", 1)], [], { "5": newestRule("7") });
     const outcome = await keepNewestList(f.backend, ["5"]);
     expect(outcome).toEqual({ kind: "moved", id: "5", said: "Moved Newest into the extras folder." });
     expect(f.createSmartPlaylist).not.toHaveBeenCalled();
     expect(f.names()).toEqual(["extras", "  Newest", "Mix"]);
+  });
+
+  it("leaves out the short tracks of the earlier list as it moves it in", async () => {
+    const f = fake([...HEAD, node("5", "Newest", "smartPlaylist", 1)], [], { "5": OLD_RULE });
+    const outcome = await keepNewestList(f.backend, ["5"]);
+    expect(outcome).toEqual({
+      kind: "moved",
+      id: "5",
+      said: "Moved Newest into the extras folder. Newest now leaves out tracks of 10 seconds or less.",
+    });
+    expect(f.setSmartRule).toHaveBeenCalledWith("5", { logic: "all", conditions: [...OLD_RULE.conditions, NOT_SHORT] });
   });
 
   it("does not take for its own a Newest that was not made that way, or a plain playlist of that name", async () => {

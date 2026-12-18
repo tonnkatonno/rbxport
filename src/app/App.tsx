@@ -94,7 +94,7 @@ import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, pruneTagPicks, toSpecFilter, type FilterState } from "@/lib/trackFilter";
 import { findTags } from "@/lib/myTags";
-import { EXTRAS_FOLDER, ensureExtras, findInExtras, keepNewestList } from "@/lib/extras";
+import { EXTRAS_FOLDER, NOT_SHORT, ensureExtras, findInExtras, keepNewestList } from "@/lib/extras";
 import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
@@ -1648,7 +1648,10 @@ function AppBody() {
           name: "Newest",
           rule: {
             logic: "all",
-            conditions: [{ property: "myTag", operator: "9", left: findTags(categories, "minimal")[0]?.id ?? "", right: "", unit: "" }],
+            conditions: [
+              { property: "myTag", operator: "9", left: findTags(categories, "minimal")[0]?.id ?? "", right: "", unit: "" },
+              NOT_SHORT,
+            ],
           },
           newest: true,
           // Made in the extras folder, wherever the row was clicked.
@@ -1881,8 +1884,9 @@ function AppBody() {
       if (outcome.kind === "present") return;
       await afterWrite(outcome.said);
       // After the tree has it: a mark for a playlist the tree lacks is one
-      // that is cleaned away as stale.
-      markNewestFirst(outcome.id, true);
+      // that is cleaned away as stale. A list that was there is listed as its
+      // owner left it.
+      if (outcome.kind === "made") markNewestFirst(outcome.id, true);
     } catch {
       // Nothing is made or moved: the next launch tries again.
     }
