@@ -830,7 +830,16 @@ impl IndexCatalog {
                 let Some(index) = playlists.index_of(u64::from(*id)) else {
                     return Vec::new();
                 };
-                let rows = if playlists.is_smart(index) {
+                let rows = if playlists.is_folder(index) {
+                    // A folder asked for as a list: the one `Self::folder`
+                    // offers as the first row of its own menu. Everything
+                    // below it, each track once, as the app lists it.
+                    library.source_rows_unlocked_on(
+                        &playlists,
+                        &TrackSource::PlaylistFolder(index),
+                        today,
+                    )
+                } else if playlists.is_smart(index) {
                     let mut rows = library.source_rows_unlocked_on(
                         &playlists,
                         &TrackSource::SmartPlaylist(index),
@@ -1075,6 +1084,13 @@ impl IndexCatalog {
     }
 
     /// A folder's children, folders first and then lists, in `Seq` order.
+    ///
+    /// A player can open a folder but has no way to look at it as one list,
+    /// which rekordbox's own browser does. So the menu of a folder that holds
+    /// anything starts with a row, named after the folder and ` - Playlist`,
+    /// that is the folder as a list: a list row under the folder's own id,
+    /// which `scope_rows` answers with every track below it. Nothing is
+    /// written to the library, and the app's tree does not see it.
     fn folder(lists: &rbl_index::Playlists, parent: u32) -> Vec<Row> {
         let parent_index = if parent == 0 {
             NO_ID
@@ -1093,7 +1109,7 @@ impl IndexCatalog {
                 lists.seq.get(i).copied().unwrap_or(0),
             )
         });
-        children
+        let mut rows: Vec<Row> = children
             .into_iter()
             .filter_map(|i| {
                 Some(Row::List {
@@ -1103,7 +1119,19 @@ impl IndexCatalog {
                     position: lists.seq.get(i).copied().unwrap_or(0),
                 })
             })
-            .collect()
+            .collect();
+        if parent != 0 && !rows.is_empty() && lists.is_folder(parent_index as usize) {
+            rows.insert(
+                0,
+                Row::List {
+                    id: parent,
+                    name: format!("{} - Playlist", lists.name(parent_index as usize)),
+                    folder: false,
+                    position: 0,
+                },
+            );
+        }
+        rows
     }
 
     /// The HISTORY menu: the link session's own history and nothing else,
@@ -2511,6 +2539,93 @@ mod tests {
                 }
             ]
         );
+    }
+
+    /// `library()` with a folder holding two lists and a sub-folder, which
+    /// holds a list of its own, and an empty folder. The lists share tracks.
+    ///
+    /// ```text
+    /// Crates (1000)
+    ///   Old (1004)             folder
+    ///     Gems (1005)          12, 10
+    ///   Peak (1002)            10, 11
+    ///   Closing (1003)         11, 12
+    /// Warm up (1001)           12, 10
+    /// Empty (1006)             folder
+    /// ```
+    fn nested_catalog() -> IndexCatalog {
+        let mut lib = library();
+        let peak = add_playlist(&mut lib, "Peak", &[0, 1]);
+        let closing = add_playlist(&mut lib, "Closing", &[1, 2]);
+        let old = add_folder(&mut lib, "Old");
+        let gems = add_playlist(&mut lib, "Gems", &[2, 0]);
+        add_folder(&mut lib, "Empty");
+        let mut playlists = (*lib.playlists()).clone();
+        for child in [peak, closing, old] {
+            playlists.parent[child] = 0;
+        }
+        playlists.parent[gems] = u32::try_from(old).unwrap();
+        lib.set_playlists(playlists);
+        IndexCatalog::new(Arc::new(Fixed(Arc::new(lib))), Played::default())
+    }
+
+    fn playlist_tracks(c: &IndexCatalog, id: u32) -> Vec<Row> {
+        c.list(&Query::Tracks {
+            scope: TrackScope::Playlist(id),
+            sort: Sort::Default,
+        })
+    }
+
+    #[test]
+    fn a_folders_menu_starts_with_the_folder_as_one_list() {
+        let c = nested_catalog();
+        let list = |id, name: &str, folder, position| Row::List {
+            id,
+            name: name.to_owned(),
+            folder,
+            position,
+        };
+        assert_eq!(
+            c.list(&Query::Folder(1000)),
+            vec![
+                // Under the folder's own id, a list and not a folder, ahead
+                // of the folder's children.
+                list(1000, "Crates - Playlist", false, 0),
+                list(1004, "Old", true, 4),
+                list(1002, "Peak", false, 2),
+                list(1003, "Closing", false, 3),
+            ]
+        );
+        // A sub-folder offers its own, and nothing is offered at the top, or
+        // by a folder with nothing in it.
+        assert_eq!(
+            c.list(&Query::Folder(1004)),
+            vec![list(1004, "Old - Playlist", false, 0), list(1005, "Gems", false, 5)]
+        );
+        assert_eq!(c.list(&Query::Folder(1006)), Vec::<Row>::new());
+        let top = c.list(&Query::Folder(0));
+        assert_eq!(ids(&top), [1000, 1006, 1001]);
+        assert!(top.iter().all(|row| match row {
+            Row::List { name, .. } => !name.ends_with(" - Playlist"),
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn a_folder_as_a_list_holds_every_track_below_it_once() {
+        let c = nested_catalog();
+        let track = |id, position| Row::Track { id, position };
+        // Peak, Closing and Gems, each track the first time it comes.
+        assert_eq!(
+            playlist_tracks(&c, 1000),
+            vec![track(10, 1), track(11, 2), track(12, 3)]
+        );
+        // A sub-folder, the same way: its own list, in its own order.
+        assert_eq!(playlist_tracks(&c, 1004), vec![track(12, 1), track(10, 2)]);
+        // Nothing in a folder, nothing in the list.
+        assert_eq!(playlist_tracks(&c, 1006), Vec::<Row>::new());
+        // A plain list is what it was.
+        assert_eq!(playlist_tracks(&c, 1002), vec![track(10, 1), track(11, 2)]);
     }
 
     #[test]
