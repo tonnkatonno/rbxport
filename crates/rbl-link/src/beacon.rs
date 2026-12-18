@@ -238,6 +238,8 @@ pub struct Held {
     pub off_stem_player: bool,
     /// The beat it stands at now; `None` for a track without a beat grid.
     pub beat: Option<u32>,
+    /// When the load was first seen.
+    since: Instant,
     /// Since when it has been paused or cued at that beat and off air.
     resting_since: Option<Instant>,
     /// The play state and the on-air flag last heard of it.
@@ -253,6 +255,13 @@ pub struct Held {
 }
 
 impl Held {
+    /// When the load was first seen. A player that takes a load command shows
+    /// the new load within a fraction of a second; one that shows a load a
+    /// good while later is showing a load of its own.
+    pub const fn first_seen(&self) -> Instant {
+        self.since
+    }
+
     /// Whether the track has settled and still stands where its load left it,
     /// so that loading it again takes nothing from whoever is at the deck. A
     /// track already in when the player was first heard from never does:
@@ -405,6 +414,7 @@ impl Shared {
                     load: self.loads,
                     off_stem_player,
                     beat,
+                    since: now,
                     resting_since: None,
                     heard: None,
                     untouched,
@@ -3368,6 +3378,23 @@ mod all_in_one_tests {
         assert_eq!(moved, Some(7));
         assert_ne!(held(&shared).load, again);
         assert!(held(&shared).off_stem_player);
+    }
+
+    #[test]
+    fn a_load_is_first_seen_when_its_first_status_is_heard() {
+        let (mut shared, start) = (Shared::default(), Instant::now());
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        shared.follow_load(2, None, PlayState::Paused, None, false, start);
+        follow(&mut shared, PlayState::Loading, 1, start, 200);
+        follow(&mut shared, PlayState::Cued, 1, start, 900);
+        let first = held(&shared);
+        assert_eq!(first.first_seen(), at(200), "from the load's first status, not from when it got in");
+        follow(&mut shared, PlayState::Cued, 1, start, 1500);
+        assert_eq!(held(&shared).first_seen(), at(200), "later statuses of the same load do not move it");
+        // Loaded again, it is another load, first seen when that begins.
+        follow(&mut shared, PlayState::Loading, 1, start, 3000);
+        assert_ne!(held(&shared).load, first.load);
+        assert_eq!(held(&shared).first_seen(), at(3000));
     }
 
     #[test]

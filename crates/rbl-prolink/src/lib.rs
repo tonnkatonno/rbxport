@@ -1155,6 +1155,13 @@ pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: 
 /// present player's USB as the source, the player acknowledges and opens a
 /// database session to that player; with rekordbox's own number and the USB
 /// slot it acknowledges and does nothing.
+///
+/// [OBS, 2026-12-18, CDJ-2000NXS2 1.87] Of 28 such commands, 24 were answered
+/// `[n, 1, 0, 0]` and followed within 25 s by 32 to 52 requests to the stem
+/// player's database. The 4 answered `[n, 0, 0, 0]` were followed by none
+/// (bar one deck's own browse of the stem player's root menu), and the deck
+/// kept the track it had. That the second byte says "taken" is not proved,
+/// but it is where the two sorts of answer differ.
 pub fn load_track_command_from(
     name: &str,
     from_device: u8,

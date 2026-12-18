@@ -79,8 +79,23 @@ track over, so it is sent only while nothing is being done with it:
   searched the track since and stands on the beat the load left it at;
 - or the track is at rest: paused or cued on one beat for five seconds, and
   not on air on the mixer. A track that is playing is never sent;
-- once: a deck that does not take the track that way is not sent it again
-  until it has held another.
+- once: a deck that takes the load and falls back to what it had is not sent
+  it again until it has held another. A deck that shows nothing of the load
+  within two seconds did not take it, and is sent it again (four times at
+  most); see below.
+
+A deck still busy with the track it has does not take the command. Seen on a
+CDJ-2000NXS2 on 2026-12-18: 4 of 28 commands were answered `1a` with
+`[n, 0, 0, 0]` where the others said `[n, 1, 0, 0]`. A deck that takes one
+shows `Loading` within a tenth of a second and then makes thirty to fifty
+requests to the stem player's database; those 4 showed nothing and asked
+nothing. The three with the deck's requests logged had been sent 0.6 to 0.8
+seconds after its last request for the track's waveform and beat grid. Such a
+track was left without stems, and also when the deck loaded it again by hand,
+until another track had been loaded on the deck. Now a load that shows nothing
+for two seconds is sent again, and a load from `rekordbox` that begins two
+seconds or more after the command is the deck's own and starts the offer over
+(`Offer` in `crates/rbl-link/src/lib.rs`, `beacon::Held::first_seen`).
 
 LINK has no command that moves a player's playhead: the load command names a
 track and nothing else. What does move it is the player's own `AUTO CUE` on

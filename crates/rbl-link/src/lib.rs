@@ -205,7 +205,9 @@ pub struct LinkExport {
 }
 
 /// What [`LinkExport::hand_over_stems`] keeps of one player, for the track it
-/// holds. A player that does not take a load it is sent is not sent it again.
+/// holds. A player that takes a load it is sent and falls back to what it had
+/// is not sent it again; one that shows nothing of it is sent it a few times
+/// more ([`TAKES_BY`], [`SENDS`]).
 #[derive(Debug, Default, Clone, Copy)]
 #[allow(clippy::struct_excessive_bools, reason = "independent things done with one player's track")]
 struct Offer {
@@ -224,11 +226,32 @@ struct Offer {
     stand_at: Option<u32>,
     /// Sent a load that it has not shown yet.
     awaited: bool,
+    /// The load the last command was sent for (the one the player held then),
+    /// when it was sent, and how many times it has been sent for that load.
+    sent_for: u64,
+    sent_at: Option<std::time::Instant>,
+    sends: u8,
+    /// Why the track is left alone, for this load, has been logged.
+    noted: bool,
 }
 
 /// How long a load is in before a player not standing where it was sent back
 /// to is taken not to go back.
 const BACK_BY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a player is given to show a load it was sent. [OBS, 2026-12-18,
+/// CDJ-2000NXS2 1.87] One that takes it shows the new load within a tenth of
+/// a second (and then asks the source's database for the track: thirty to
+/// fifty requests); one that does not take it says `1a` with `[n, 0, 0, 0]`
+/// where a taking one says `[n, 1, 0, 0]`, and does nothing at all. The three
+/// seen on 2026-12-18 were each sent while the deck was asking for the
+/// track's waveform and beat grid, 0.6 to 0.8 s after its last request for
+/// them.
+const TAKES_BY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How many times a load is sent for one load a player holds, before it is
+/// left as it is.
+const SENDS: u8 = 4;
 
 /// The port a deck asks a player's portmap on: the privileged one, where
 /// rekordbox's is 50111. [OBS static, CDJ-2000NXS2 1.87] A deck picks by the
@@ -719,8 +742,13 @@ impl LinkExport {
     /// second case the player is given a memory cue where it rests
     /// ([`IndexCatalog::stand_at`]), which one with `AUTO CUE` on `MEMORY`
     /// loads to; one that does not is only sent what it has not moved in from
-    /// then on. To be called every so often while the link is up; answers
-    /// with the players and tracks sent for their stems.
+    /// then on. A player that shows nothing of a load within [`TAKES_BY`] did
+    /// not take it (it was still busy with what it holds) and is sent it
+    /// again, up to [`SENDS`] times; a load from `rekordbox` that begins later
+    /// than that is the player's own, and starts the offer over. One that
+    /// takes it and falls back to what it had is not sent it again. To be
+    /// called every so often while the link is up; answers with the players
+    /// and tracks sent for their stems.
     pub fn hand_over_stems(&self) -> Vec<(u8, u32)> {
         let Some(bank) = self.stem.lock().as_ref().map(|side| side.bank.clone()) else { return Vec::new() };
         if self.stem_player().is_none() {
@@ -739,8 +767,23 @@ impl LinkExport {
                 *offer = Offer { track: held.track, ..Offer::default() };
                 self.catalog.stand_anywhere(number);
             }
+            // A load from rekordbox that began a good while after the last
+            // command is the player's own: it did not take what it was sent
+            // (and so is not in the way of a load being sent again), where
+            // one that began at once is the answer to it, even when the
+            // player falls back to what it had. That is not sent again.
+            if !held.off_stem_player
+                && offer.sent_for != held.load
+                && offer.sent_at.is_some_and(|at| held.first_seen() >= at + TAKES_BY)
+            {
+                tracing::debug!(player = number, track = held.track, "a load of the player's own: its track is offered again");
+                (offer.put_back, offer.sent, offer.awaited) = (false, false, false);
+                (offer.sent_at, offer.sends, offer.stand_at) = (None, 0, None);
+                self.catalog.stand_anywhere(number);
+            }
             if offer.load != held.load {
                 offer.load = held.load;
+                offer.noted = false;
                 // Off the stem player with the stems in the bank, it has them.
                 offer.has_them = held.off_stem_player && stem_bank_tracks(&bank).contains(&held.track);
                 // A load that is not one of ours starts where it starts.
@@ -774,10 +817,42 @@ impl LinkExport {
                 if held.has_settled() {
                     // All done: a later load without them starts over.
                     (offer.put_back, offer.sent) = (false, false);
+                    (offer.sent_at, offer.sends) = (None, 0);
                 }
                 continue;
             }
-            let tried = if held.off_stem_player { offer.put_back } else { offer.sent };
+            let mut tried = if held.off_stem_player { offer.put_back } else { offer.sent };
+            // One that shows nothing in the time a load takes to show did not
+            // take it: it was busy with what it holds. It is sent again, a
+            // few times, to the same rules as the first.
+            if tried
+                && offer.sent_for == held.load
+                && offer.sent_at.is_some_and(|at| now.saturating_duration_since(at) >= TAKES_BY)
+            {
+                if offer.sends < SENDS {
+                    tracing::info!(
+                        player = number,
+                        track = held.track,
+                        sends = offer.sends,
+                        "the player showed nothing of the load it was sent: sending it again",
+                    );
+                    if held.off_stem_player {
+                        offer.put_back = false;
+                    } else {
+                        offer.sent = false;
+                    }
+                    offer.awaited = false;
+                    tried = false;
+                } else if offer.sends == SENDS {
+                    tracing::warn!(
+                        player = number,
+                        track = held.track,
+                        sends = offer.sends,
+                        "the player took none of the loads it was sent: left as it is",
+                    );
+                    offer.sends = SENDS + 1;
+                }
+            }
             if tried || !self.by_stem_player(player, held.track) {
                 continue;
             }
@@ -786,6 +861,17 @@ impl LinkExport {
             } else if held.rests(now) && held.beat.is_some() && !loses_place.contains(&number) {
                 held.beat
             } else {
+                // Said once for a load that has settled, with all the deck has
+                // told of it: why it is not sent now.
+                if held.has_settled() && !std::mem::replace(&mut offer.noted, true) {
+                    tracing::debug!(
+                        player = number,
+                        track = held.track,
+                        ?held,
+                        loses_place = loses_place.contains(&number),
+                        "the track has stems, but the deck has done something with it: left alone for now",
+                    );
+                }
                 continue;
             };
             // A load from rekordbox needs its export mounted.
@@ -807,6 +893,11 @@ impl LinkExport {
             match loaded {
                 Ok(()) => {
                     (offer.stand_at, offer.awaited) = (stand_at, true);
+                    if offer.sent_for != held.load {
+                        offer.sends = 0;
+                    }
+                    offer.sends = offer.sends.saturating_add(1);
+                    (offer.sent_for, offer.sent_at) = (held.load, Some(now));
                     if held.off_stem_player {
                         offer.put_back = true;
                     } else {

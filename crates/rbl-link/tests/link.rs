@@ -629,6 +629,32 @@ fn a_track_with_stems_is_loaded_off_the_stem_player_and_the_rest_from_rekordbox(
     assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 1));
     fs::write(&index_file, &index).unwrap();
 
+    // A deck still busy with the track it holds acknowledges the command and
+    // does nothing: it shows no new load. That is sent again once it is plain
+    // that nothing is coming, and a load the deck makes of its own a good while
+    // after is offered from the start.
+    let three = format!(r#"{{"keyed_by":"rbxport-library","tracks":{{"{}":{{}}}}}}"#, track + 3);
+    fs::write(&index_file, &three).unwrap();
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, loading);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, cued);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track + 3)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 3));
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, cued);
+    assert!(link.hand_over_stems().is_empty(), "it may still be on its way");
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, cued);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track + 3)], "it showed nothing of it");
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 3));
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, cued);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, cued);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, loading);
+    says(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 3, cued);
+    assert_eq!(link.hand_over_stems(), [(Deck::NUMBER, track + 3)], "its own load, offered from the start");
+    assert_eq!(deck.hear(LOAD_TRACK).0, off_the_stem_player(track + 3));
+    says(4, SLOT_USB, track + 3, cued);
+    assert!(link.hand_over_stems().is_empty(), "it has them");
+    fs::write(&index_file, &index).unwrap();
+
     // One the deck has been moved in is sent once it rests, and is to stand
     // where it did: the stem player's database gives the deck a memory cue at
     // that beat, which it loads to with AUTO CUE on MEMORY.
