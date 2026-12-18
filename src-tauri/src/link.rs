@@ -411,10 +411,13 @@ fn player_cue(cue: &rbl_link::PlayerCue) -> rbl_db::write::PlayerCue {
 /// cue edit in the window does (`cues.rs`), so the next request for the
 /// track's cues, from a player or the window, has it.
 fn player_cue_edit(state: &AppState, track: &str, cue: &rbl_db::write::PlayerCue, save: bool) -> Result<(), rbl_db::DbError> {
-    let library = state.library().map_err(|error| rbl_db::DbError::Open(error.message))?;
     state.write_then(
         |writer| if save { writer.save_player_cue(track, cue).map(|_| ()) } else { writer.delete_player_cue(track, cue).map(|_| ()) },
-        |db, ()| Ok(rbl_index::reload_cues_of(db, &library, track)?),
+        |db, ()| {
+            // Taken here, under the edit gate: a write that ended while this one waited published a copy of the library.
+            let library = state.library().map_err(|error| rbl_db::DbError::Open(error.message))?;
+            Ok(rbl_index::reload_cues_of(db, &library, track)?)
+        },
     )
 }
 

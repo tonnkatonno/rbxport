@@ -241,7 +241,6 @@ async fn edit_cues<R: tauri::Runtime>(
     edit: CueEdit,
     record: Record,
 ) -> AppResult<CueChange> {
-    let library = state.library()?;
     let writing = Arc::clone(&state);
     let label = edit.label();
     let recorded = matches!(record, Record::Entry);
@@ -269,6 +268,8 @@ async fn edit_cues<R: tauri::Runtime>(
         // The writer held the file read-write; `write` has closed it before
         // the read-only handle below opens, as an edit in `commands.rs` is.
         let db = state.open_read_only().map_err(write_error)?;
+        // The library that is published now: a write that ended while this one waited published a copy.
+        let library = state.library()?;
         rbl_index::reload_cues_of(&db, &library, &change.track)
             .map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
         Ok(change)
@@ -366,36 +367,40 @@ pub(crate) async fn add_hot_cues_batch<R: tauri::Runtime>(
 ) -> AppResult<Vec<HotCueBatchOutcome>> {
     use tauri::Manager as _;
     let state = Arc::clone(&app.state::<Arc<AppState>>());
-    let library = state.library()?;
-    let mut taken: std::collections::HashMap<String, std::collections::HashSet<char>> = std::collections::HashMap::new();
-    let mut outcomes = Vec::with_capacity(plans.len());
-    let mut steps: Vec<Addition> = Vec::new();
-    for plan in &plans {
-        let mut outcome = HotCueBatchOutcome { track: plan.track.clone(), ..HotCueBatchOutcome::default() };
-        match library.row_of(&plan.track) {
-            None => outcome.skipped.extend(plan.cues.iter().map(|&(letter, _)| (letter.to_ascii_uppercase(), "no such track".to_owned()))),
-            Some(row) => {
-                let taken = taken
-                    .entry(plan.track.clone())
-                    .or_insert_with(|| library.cues_of(row).iter().filter_map(Cue::hot_letter).collect());
-                let (todo, skipped) = plan_additions(taken, &plan.cues);
-                outcome.skipped = skipped;
-                if !todo.is_empty() {
-                    let edits = todo
-                        .into_iter()
-                        .map(|(letter, position_ms)| {
-                            (letter, position_ms, CueEdit::Add { track: plan.track.clone(), kind: CueKind::Hot(letter), position_ms })
-                        })
-                        .collect();
-                    steps.push((outcomes.len(), edits));
+    let outcomes = blocking("add_hot_cues_batch", move || {
+        // The edit gate is held from the planning to the reload below (it is reentrant, so `write` takes it again). A
+        // write that ends while this one waits publishes a copy of the library with a cue table of its own; a library
+        // taken before that and filled in after it is the old copy, and the cues written here would be missing from the
+        // one everybody reads (a deck writing its history in the middle of a batch did that to six tracks).
+        let _gate = state.edit_gate.lock();
+        let library = state.library()?;
+        let mut taken: std::collections::HashMap<String, std::collections::HashSet<char>> = std::collections::HashMap::new();
+        let mut outcomes = Vec::with_capacity(plans.len());
+        let mut steps: Vec<Addition> = Vec::new();
+        for plan in &plans {
+            let mut outcome = HotCueBatchOutcome { track: plan.track.clone(), ..HotCueBatchOutcome::default() };
+            match library.row_of(&plan.track) {
+                None => outcome.skipped.extend(plan.cues.iter().map(|&(letter, _)| (letter.to_ascii_uppercase(), "no such track".to_owned()))),
+                Some(row) => {
+                    let taken = taken
+                        .entry(plan.track.clone())
+                        .or_insert_with(|| library.cues_of(row).iter().filter_map(Cue::hot_letter).collect());
+                    let (todo, skipped) = plan_additions(taken, &plan.cues);
+                    outcome.skipped = skipped;
+                    if !todo.is_empty() {
+                        let edits = todo
+                            .into_iter()
+                            .map(|(letter, position_ms)| {
+                                (letter, position_ms, CueEdit::Add { track: plan.track.clone(), kind: CueKind::Hot(letter), position_ms })
+                            })
+                            .collect();
+                        steps.push((outcomes.len(), edits));
+                    }
                 }
             }
+            outcomes.push(outcome);
         }
-        outcomes.push(outcome);
-    }
-    let touched: Vec<String> = steps.iter().map(|(i, _)| outcomes[*i].track.clone()).collect();
-    let outcomes = blocking("add_hot_cues_batch", move || {
-        let mut outcomes = outcomes;
+        let touched: Vec<String> = steps.iter().map(|(i, _)| outcomes[*i].track.clone()).collect();
         if steps.is_empty() {
             return Ok(outcomes);
         }
@@ -419,6 +424,8 @@ pub(crate) async fn add_hot_cues_batch<R: tauri::Runtime>(
             }
         }
         let db = state.open_read_only().map_err(write_error)?;
+        // The library that is published now, not the one taken before the write.
+        let library = state.library()?;
         for track in &touched {
             rbl_index::reload_cues_of(&db, &library, track).map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
         }
@@ -489,26 +496,30 @@ pub(crate) async fn arrange_hot_cues<R: tauri::Runtime>(
 ) -> AppResult<Vec<ArrangeOutcome>> {
     use tauri::Manager as _;
     let state = Arc::clone(&app.state::<Arc<AppState>>());
-    let library = state.library()?;
-    let mut outcomes = Vec::with_capacity(plans.len());
-    let mut steps: Vec<(usize, Vec<Step>)> = Vec::new();
-    for plan in &plans {
-        let mut outcome = ArrangeOutcome { track: plan.track.clone(), ..ArrangeOutcome::default() };
-        match library.row_of(&plan.track) {
-            None => outcome.skipped.push("no such track".to_owned()),
-            Some(row) => {
-                let (edits, skipped) = plan_arrangement(&library.cues_of(row), plan);
-                outcome.skipped = skipped;
-                if !edits.is_empty() {
-                    steps.push((outcomes.len(), edits));
+    let outcomes = blocking("arrange_hot_cues", move || {
+        // The edit gate is held from the planning to the reload below (it is reentrant, so `write` takes it again). A
+        // write that ends while this one waits publishes a copy of the library with a cue table of its own; a library
+        // taken before that and filled in after it is the old copy, and the cues written here would be missing from the
+        // one everybody reads (a deck writing its history in the middle of a batch did that to six tracks).
+        let _gate = state.edit_gate.lock();
+        let library = state.library()?;
+        let mut outcomes = Vec::with_capacity(plans.len());
+        let mut steps: Vec<(usize, Vec<Step>)> = Vec::new();
+        for plan in &plans {
+            let mut outcome = ArrangeOutcome { track: plan.track.clone(), ..ArrangeOutcome::default() };
+            match library.row_of(&plan.track) {
+                None => outcome.skipped.push("no such track".to_owned()),
+                Some(row) => {
+                    let (edits, skipped) = plan_arrangement(&library.cues_of(row), plan);
+                    outcome.skipped = skipped;
+                    if !edits.is_empty() {
+                        steps.push((outcomes.len(), edits));
+                    }
                 }
             }
+            outcomes.push(outcome);
         }
-        outcomes.push(outcome);
-    }
-    let touched: Vec<String> = steps.iter().map(|(i, _)| outcomes[*i].track.clone()).collect();
-    let outcomes = blocking("arrange_hot_cues", move || {
-        let mut outcomes = outcomes;
+        let touched: Vec<String> = steps.iter().map(|(i, _)| outcomes[*i].track.clone()).collect();
         if steps.is_empty() {
             return Ok(outcomes);
         }
@@ -533,6 +544,8 @@ pub(crate) async fn arrange_hot_cues<R: tauri::Runtime>(
             }
         }
         let db = state.open_read_only().map_err(write_error)?;
+        // The library that is published now, not the one taken before the write.
+        let library = state.library()?;
         for track in &touched {
             rbl_index::reload_cues_of(&db, &library, track).map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
         }

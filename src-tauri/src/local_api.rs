@@ -1214,6 +1214,43 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_that_waits_behind_another_write_still_fills_the_library_everybody_reads() {
+        // A write that ends with a refresh (a deck recording its history, a play count) publishes a copy of the library, cue
+        // table and all. A batch that had taken the library before that and filled it in after it filled the old copy: its cues
+        // were in the database and missing from what a client read, until the app restarted.
+        let (_dir, app) = app_over_fixture();
+        let state = app.state::<Arc<AppState>>();
+        let early = state.library().unwrap();
+        let ids: Vec<String> = early.ids.iter().take(2).map(ToString::to_string).collect();
+        let body = json!({ "tracks": [
+            { "id": ids[0], "cues": [{ "slot": "A", "ms": 1000 }, { "slot": "E", "ms": 500 }] },
+            { "id": ids[1], "cues": [{ "slot": "A", "ms": 2000 }] },
+        ] })
+        .to_string();
+        let mut batch = None;
+        state
+            .write_then(
+                |_| {
+                    let handle = app.handle().clone();
+                    batch = Some(std::thread::spawn(move || add_hot_cues_batch(&handle, body.as_bytes(), true)));
+                    // Long enough for the batch to be waiting for the gate this write holds.
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    Ok(())
+                },
+                |db, ()| state.refresh_metadata(db, &[], false).map(|_| ()),
+            )
+            .unwrap();
+        let (status, reply) = batch.unwrap().join().unwrap();
+        assert_eq!(status, 200, "{reply}");
+        assert!(!Arc::ptr_eq(&early, &state.library().unwrap()), "the other write published a copy of the library");
+        for (id, want) in [(&ids[0], 2), (&ids[1], 1)] {
+            let (status, reply) = track_cues(&state, id);
+            assert_eq!(status, 200);
+            assert_eq!(reply["cues"].as_array().unwrap().len(), want, "{id}: what a client reads has the new cues");
+        }
+    }
+
+    #[test]
     fn hot_cues_go_onto_many_tracks_in_one_write_and_a_taken_slot_is_never_replaced() {
         let (_dir, app) = app_over_fixture();
         let state = app.state::<Arc<AppState>>();
