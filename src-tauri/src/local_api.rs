@@ -41,6 +41,9 @@
 //! - `GET  /v1/tracks/{id}/cues`: the track cues (memory and hot, hot ones with their letter).
 //! - `POST /v1/tracks/{id}/hotcues` with `{"cues": [{"slot": "B", "ms": 88275}, ...]}`, slots A to H: adds hot cues. A slot that is
 //!   already taken is skipped and reported, never replaced.
+//! - `POST /v1/hotcues/add` with `{"tracks": [{"id": "123", "cues": [{"slot": "B", "ms": 88275}, ...]}, ...]}` (`hotcues_add`), 1 to 500
+//!   tracks with 1 to 16 cues each (4000 cues at most in all): the same as the route above for many tracks in one write, and not an
+//!   entry of the Undo history. A taken slot is skipped and reported, never replaced; an unknown track is reported, not an error.
 //! - `POST /v1/hotcues/arrange` with `{"tracks": [{"id": "123", "delete": ["A"], "move": [["B", "A"]]}, ...]}`, 1 to 500 tracks:
 //!   deletes, then moves hot cues to free slots, in one write. Letters name the slots as they were; a move onto a taken slot is
 //!   skipped and reported.
@@ -64,7 +67,7 @@ pub const WRITE_ENV: &str = "RBXPORT_API_WRITE";
 pub const TOKEN_FILE_ENV: &str = "RBXPORT_API_TOKEN_FILE";
 
 /// What a client has to know about before it relies on it: see `GET /v1/status`.
-const FEATURES: &[&str] = &["playlist_folders", "playlist_folder_paths", "playlist_move"];
+const FEATURES: &[&str] = &["playlist_folders", "playlist_folder_paths", "playlist_move", "hotcues_add"];
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
@@ -259,6 +262,7 @@ fn route(request: &Request, app: &AppHandle, allow_write: bool) -> Reply {
         ("GET", ["v1", "tracks", id, "cues"]) => track_cues(&state, id),
         ("POST", ["v1", "tracks", id, "grid"]) => edit_grid(app, &state, id, &request.body, allow_write),
         ("POST", ["v1", "tracks", id, "hotcues"]) => add_hot_cues(app, &state, id, &request.body, allow_write),
+        ("POST", ["v1", "hotcues", "add"]) => add_hot_cues_batch(app, &request.body, allow_write),
         ("POST", ["v1", "hotcues", "arrange"]) => arrange_hot_cues(app, &request.body, allow_write),
         (_, ["v1", ..]) => fail(404, "no such route, or the method is not allowed on it"),
         _ => fail(404, "no such route"),
@@ -606,7 +610,12 @@ fn edit_grid(app: &AppHandle, state: &AppState, id: &str, body: &[u8], allow_wri
 /// `{"cues": [{"slot": "B", "ms": 88275}, ...]}`: hot cue letters A to H with positions in ms (up to 24 h), 1 to 16 of them.
 fn parse_hot_cues(body: &[u8]) -> Result<Vec<(char, u32)>, String> {
     let parsed: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON".to_owned())?;
-    let list = parsed.get("cues").and_then(Value::as_array).ok_or_else(|| "\"cues\" must be a list".to_owned())?;
+    hot_cue_list(parsed.get("cues"))
+}
+
+/// The `"cues"` list of one track: [`parse_hot_cues`] on its own, and each track of a batch.
+fn hot_cue_list(list: Option<&Value>) -> Result<Vec<(char, u32)>, String> {
+    let list = list.and_then(Value::as_array).ok_or_else(|| "\"cues\" must be a list".to_owned())?;
     if list.is_empty() || list.len() > 16 {
         return Err("1 to 16 cues per request".to_owned());
     }
@@ -629,6 +638,57 @@ fn parse_hot_cues(body: &[u8]) -> Result<Vec<(char, u32)>, String> {
             Ok((slot, ms))
         })
         .collect()
+}
+
+/// The most cues one batch request may add, over all its tracks: a request is one write on the library, so it stays short.
+const MAX_BATCH_CUES: usize = 4000;
+
+/// `{"tracks": [{"id": "123", "cues": [{"slot": "B", "ms": 88275}, ...]}, ...]}`, 1 to 500 tracks, each with the cues of [`parse_hot_cues`].
+fn parse_hot_cue_batch(body: &[u8]) -> Result<Vec<crate::cues::HotCuePlan>, String> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON".to_owned())?;
+    let list = parsed.get("tracks").and_then(Value::as_array).ok_or_else(|| "\"tracks\" must be a list".to_owned())?;
+    if list.is_empty() || list.len() > 500 {
+        return Err("1 to 500 tracks per request".to_owned());
+    }
+    let plans = list
+        .iter()
+        .map(|t| {
+            let track = t.get("id").and_then(content_id).ok_or_else(|| "each track needs an \"id\" (digits)".to_owned())?;
+            Ok(crate::cues::HotCuePlan { track, cues: hot_cue_list(t.get("cues"))? })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if plans.iter().map(|p| p.cues.len()).sum::<usize>() > MAX_BATCH_CUES {
+        return Err(format!("{MAX_BATCH_CUES} cues at most per request"));
+    }
+    Ok(plans)
+}
+
+fn add_hot_cues_batch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, body: &[u8], allow_write: bool) -> Reply {
+    if !allow_write {
+        return fail(403, format!("writes are off; start rbxport with {WRITE_ENV}=1"));
+    }
+    let plans = match parse_hot_cue_batch(body) {
+        Ok(plans) => plans,
+        Err(message) => return fail(400, message),
+    };
+    match tauri::async_runtime::block_on(crate::cues::add_hot_cues_batch(app.clone(), plans)) {
+        Ok(done) => {
+            let added: usize = done.iter().map(|o| o.added.len()).sum();
+            tracing::info!(tracks = done.len(), added, "local API added hot cues in a batch");
+            let tracks: Vec<Value> = done
+                .iter()
+                .map(|o| {
+                    json!({
+                        "id": o.track,
+                        "added": o.added.iter().map(|(slot, ms, cue)| json!({ "slot": slot.to_string(), "ms": ms, "id": cue })).collect::<Vec<_>>(),
+                        "skipped": o.skipped.iter().map(|(slot, why)| json!({ "slot": slot.to_string(), "reason": why })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            (200, json!({ "ok": true, "tracks": tracks }))
+        }
+        Err(e) => (409, json!({ "error": e.message })),
+    }
 }
 
 fn add_hot_cues(app: &AppHandle, state: &AppState, id: &str, body: &[u8], allow_write: bool) -> Reply {
@@ -984,7 +1044,7 @@ mod tests {
         assert_eq!(status, 403);
         let (status, reply) = super::status(&state, true);
         assert_eq!(status, 200);
-        assert_eq!(reply["features"], json!(["playlist_folders", "playlist_folder_paths", "playlist_move"]));
+        assert_eq!(reply["features"], json!(["playlist_folders", "playlist_folder_paths", "playlist_move", "hotcues_add"]));
     }
 
     /// The names of the top level in the order the tree shows them.
@@ -1126,6 +1186,100 @@ mod tests {
         }
         let many = format!(r#"{{"cues": [{}]}}"#, vec![r#"{"slot": "A", "ms": 1}"#; 17].join(","));
         assert!(parse_hot_cues(many.as_bytes()).is_err(), "over 16 cues");
+    }
+
+    #[test]
+    fn a_batch_of_hot_cues_names_tracks_with_their_cues_and_is_capped() {
+        let ok = parse_hot_cue_batch(br#"{"tracks": [{"id": "12", "cues": [{"slot": "a", "ms": 5}]}, {"id": 7, "cues": [{"slot": "F", "ms": 0}, {"slot": "B", "ms": 9}]}]}"#).unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!((ok[0].track.as_str(), ok[0].cues.clone()), ("12", vec![('A', 5)]));
+        assert_eq!((ok[1].track.as_str(), ok[1].cues.clone()), ("7", vec![('F', 0), ('B', 9)]));
+        for bad in [
+            &br#"{"tracks": []}"#[..],
+            br#"{"tracks": [{"cues": [{"slot": "A", "ms": 1}]}]}"#,
+            br#"{"tracks": [{"id": "x1", "cues": [{"slot": "A", "ms": 1}]}]}"#,
+            br#"{"tracks": [{"id": "1"}]}"#,
+            br#"{"tracks": [{"id": "1", "cues": []}]}"#,
+            br#"{"tracks": [{"id": "1", "cues": [{"slot": "Z", "ms": 1}]}]}"#,
+            br#"{"cues": [{"slot": "A", "ms": 1}]}"#,
+            b"[]",
+        ] {
+            assert!(parse_hot_cue_batch(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        let track = |id: usize, n: usize| format!(r#"{{"id": "{id}", "cues": [{}]}}"#, vec![r#"{"slot": "A", "ms": 1}"#; n].join(","));
+        let body = |tracks: Vec<String>| format!(r#"{{"tracks": [{}]}}"#, tracks.join(","));
+        assert!(parse_hot_cue_batch(body((1..=501).map(|i| track(i, 1)).collect()).as_bytes()).is_err(), "over 500 tracks");
+        assert!(parse_hot_cue_batch(body((1..=250).map(|i| track(i, 16)).collect()).as_bytes()).is_ok(), "4000 cues");
+        assert!(parse_hot_cue_batch(body((1..=251).map(|i| track(i, 16)).collect()).as_bytes()).is_err(), "over 4000 cues");
+    }
+
+    #[test]
+    fn hot_cues_go_onto_many_tracks_in_one_write_and_a_taken_slot_is_never_replaced() {
+        let (_dir, app) = app_over_fixture();
+        let state = app.state::<Arc<AppState>>();
+        let ids: Vec<String> = state.library().unwrap().ids.iter().take(2).map(ToString::to_string).collect();
+        let add = |body: Value, allow: bool| add_hot_cues_batch(app.handle(), body.to_string().as_bytes(), allow);
+        // Hot cues of a track as `(slot, ms)`, from the route a client reads them with.
+        let hot = |id: &str| -> Vec<(String, u64)> {
+            let (status, reply) = track_cues(&state, id);
+            assert_eq!(status, 200);
+            let mut got: Vec<(String, u64)> = reply["cues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|c| Some((c["slot"].as_str()?.to_owned(), c["ms"].as_u64()?)))
+                .collect();
+            got.sort();
+            got
+        };
+        let (first_before, second_before) = (hot(&ids[0]), hot(&ids[1]));
+        assert!(first_before.is_empty() && second_before.is_empty(), "the fixture's first tracks have no hot cues");
+        let history = |s: &AppState| s.edit_history.lock().undo.len();
+        let undo_before = history(&state);
+
+        let request = json!({ "tracks": [
+            { "id": ids[0], "cues": [{ "slot": "A", "ms": 1000 }, { "slot": "B", "ms": 2000 }, { "slot": "b", "ms": 3000 }] },
+            { "id": ids[1], "cues": [{ "slot": "E", "ms": 5000 }, { "slot": "F", "ms": 6000 }] },
+            { "id": "999999999", "cues": [{ "slot": "A", "ms": 1 }] },
+        ] });
+        let (status, reply) = add(request.clone(), true);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["ok"], true);
+        let tracks = reply["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 3);
+        let letters = |t: &Value, field: &str| -> Vec<String> { t[field].as_array().unwrap().iter().map(|c| c["slot"].as_str().unwrap().to_owned()).collect() };
+        assert_eq!(letters(&tracks[0], "added"), ["A", "B"]);
+        assert_eq!(tracks[0]["skipped"], json!([{ "slot": "B", "reason": "occupied" }]), "a letter asked for twice");
+        assert_eq!(letters(&tracks[1], "added"), ["E", "F"]);
+        assert_eq!(tracks[2]["added"], json!([]));
+        assert_eq!(tracks[2]["skipped"], json!([{ "slot": "A", "reason": "no such track" }]));
+        assert_eq!(hot(&ids[0]), [("A".to_owned(), 1000), ("B".to_owned(), 2000)]);
+        assert_eq!(hot(&ids[1]), [("E".to_owned(), 5000), ("F".to_owned(), 6000)]);
+        assert_eq!(history(&state), undo_before, "a batch is not an entry of the Undo history");
+
+        // The same request again: every slot is taken, nothing moves.
+        let (status, reply) = add(request, true);
+        assert_eq!(status, 200, "{reply}");
+        let tracks = reply["tracks"].as_array().unwrap();
+        assert_eq!(tracks[0]["added"], json!([]));
+        assert_eq!(tracks[1]["added"], json!([]));
+        assert_eq!(tracks[1]["skipped"], json!([{ "slot": "E", "reason": "occupied" }, { "slot": "F", "reason": "occupied" }]));
+        assert_eq!(hot(&ids[0]), [("A".to_owned(), 1000), ("B".to_owned(), 2000)]);
+
+        // A track named twice in one request counts the first entry's letters as taken.
+        let (status, reply) = add(json!({ "tracks": [
+            { "id": ids[0], "cues": [{ "slot": "C", "ms": 7000 }] },
+            { "id": ids[0], "cues": [{ "slot": "C", "ms": 8000 }, { "slot": "D", "ms": 9000 }] },
+        ] }), true);
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(hot(&ids[0]), [("A".to_owned(), 1000), ("B".to_owned(), 2000), ("C".to_owned(), 7000), ("D".to_owned(), 9000)]);
+
+        // Refused: no write permission, a body that is not a request.
+        let (status, _) = add(json!({ "tracks": [{ "id": ids[1], "cues": [{ "slot": "H", "ms": 1 }] }] }), false);
+        assert_eq!(status, 403);
+        assert_eq!(hot(&ids[1]).len(), 2);
+        let (status, _) = add_hot_cues_batch(app.handle(), br#"{"tracks": []}"#, true);
+        assert_eq!(status, 400);
     }
 
     fn parse(text: &str) -> Result<Request, (u16, &'static str)> {

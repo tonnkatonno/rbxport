@@ -320,6 +320,117 @@ pub(crate) async fn add_hot_cues<R: tauri::Runtime>(
     Ok(outcome)
 }
 
+/// One track's hot cues to add in a batch, for the local API: letters with positions in milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotCuePlan {
+    pub track: String,
+    pub cues: Vec<(char, u32)>,
+}
+
+/// The letters a batch left out, each with the reason.
+type Skipped = Vec<(char, String)>;
+
+/// What a batch did on one track: the cues added (letter, position in ms, new cue id) and the letters left out.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HotCueBatchOutcome {
+    pub track: String,
+    pub added: Vec<(char, u32, String)>,
+    pub skipped: Skipped,
+}
+
+/// Which of a track's wanted cues can go in: a letter already in `taken` (a cue on the track, or the same letter asked for earlier
+/// in the batch) is left out and reported, and the letters that go in are added to `taken`. Nothing is ever replaced.
+fn plan_additions(taken: &mut std::collections::HashSet<char>, wanted: &[(char, u32)]) -> (Vec<(char, u32)>, Skipped) {
+    let (mut todo, mut skipped) = (Vec::new(), Vec::new());
+    for &(letter, position_ms) in wanted {
+        let letter = letter.to_ascii_uppercase();
+        if taken.insert(letter) {
+            todo.push((letter, position_ms));
+        } else {
+            skipped.push((letter, "occupied".to_owned()));
+        }
+    }
+    (todo, skipped)
+}
+
+type Addition = (usize, Vec<(char, u32, CueEdit)>);
+
+/// Adds hot cues to many tracks in one write, for the local API (a client that cues thousands of tracks would otherwise take hours,
+/// one save per cue). Like [`add_hot_cues`] it never replaces a cue: a slot the track already has is skipped and reported. Unlike it,
+/// the writes are not entries of the Undo history: a client working in the background must not fill the user's Undo with cues the user
+/// did not make (the client's own list of what it added is how they come off again, through [`arrange_hot_cues`]). Afterwards every
+/// touched track's cues are re-read and `cues:changed` names it.
+pub(crate) async fn add_hot_cues_batch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    plans: Vec<HotCuePlan>,
+) -> AppResult<Vec<HotCueBatchOutcome>> {
+    use tauri::Manager as _;
+    let state = Arc::clone(&app.state::<Arc<AppState>>());
+    let library = state.library()?;
+    let mut taken: std::collections::HashMap<String, std::collections::HashSet<char>> = std::collections::HashMap::new();
+    let mut outcomes = Vec::with_capacity(plans.len());
+    let mut steps: Vec<Addition> = Vec::new();
+    for plan in &plans {
+        let mut outcome = HotCueBatchOutcome { track: plan.track.clone(), ..HotCueBatchOutcome::default() };
+        match library.row_of(&plan.track) {
+            None => outcome.skipped.extend(plan.cues.iter().map(|&(letter, _)| (letter.to_ascii_uppercase(), "no such track".to_owned()))),
+            Some(row) => {
+                let taken = taken
+                    .entry(plan.track.clone())
+                    .or_insert_with(|| library.cues_of(row).iter().filter_map(Cue::hot_letter).collect());
+                let (todo, skipped) = plan_additions(taken, &plan.cues);
+                outcome.skipped = skipped;
+                if !todo.is_empty() {
+                    let edits = todo
+                        .into_iter()
+                        .map(|(letter, position_ms)| {
+                            (letter, position_ms, CueEdit::Add { track: plan.track.clone(), kind: CueKind::Hot(letter), position_ms })
+                        })
+                        .collect();
+                    steps.push((outcomes.len(), edits));
+                }
+            }
+        }
+        outcomes.push(outcome);
+    }
+    let touched: Vec<String> = steps.iter().map(|(i, _)| outcomes[*i].track.clone()).collect();
+    let outcomes = blocking("add_hot_cues_batch", move || {
+        let mut outcomes = outcomes;
+        if steps.is_empty() {
+            return Ok(outcomes);
+        }
+        let results = match state.write(|writer| {
+            Ok(steps
+                .into_iter()
+                .map(|(i, edits)| {
+                    (i, edits.into_iter().map(|(letter, position_ms, edit)| (letter, position_ms, apply(writer, edit))).collect::<Vec<_>>())
+                })
+                .collect::<Vec<_>>())
+        }) {
+            Ok(results) => results,
+            Err(refused) => return Err(write_error(refused)),
+        };
+        for (i, done) in results {
+            for (letter, position_ms, result) in done {
+                match result {
+                    Ok(change) => outcomes[i].added.push((letter, position_ms, change.cue)),
+                    Err(e) => outcomes[i].skipped.push((letter, e.message)),
+                }
+            }
+        }
+        let db = state.open_read_only().map_err(write_error)?;
+        for track in &touched {
+            rbl_index::reload_cues_of(&db, &library, track).map_err(|e| AppError::new(ErrorKind::Internal, e.to_string()))?;
+        }
+        Ok(outcomes)
+    })
+    .await?;
+    for o in outcomes.iter().filter(|o| !o.added.is_empty()) {
+        let _ = tauri::Emitter::emit(&app, "cues:changed", &o.track);
+    }
+    Ok(outcomes)
+}
+
 /// One track's hot cues rearranged, for the local API (fork): the cues at `delete` removed, then each `(from, to)` move made, in
 /// order. Letters name the slots as they were before anything happened; a move is made only into a slot that is free by then,
 /// so nothing slides and nothing is overwritten.
@@ -635,6 +746,18 @@ mod tests {
         fn cues(&self, track: &str) -> Vec<Cue> {
             self.library.cues_of(self.library.row_of(track).unwrap())
         }
+    }
+
+    #[test]
+    fn a_batch_leaves_out_a_taken_letter_and_a_letter_asked_for_twice() {
+        let mut taken: std::collections::HashSet<char> = ['A'].into_iter().collect();
+        let (todo, skipped) = plan_additions(&mut taken, &[('a', 1), ('b', 2), ('B', 3), ('e', 4)]);
+        assert_eq!(todo, [('B', 2), ('E', 4)]);
+        assert_eq!(skipped, [('A', "occupied".to_owned()), ('B', "occupied".to_owned())]);
+        // Another entry for the same track sees what the first one took.
+        let (todo, skipped) = plan_additions(&mut taken, &[('E', 9), ('F', 9)]);
+        assert_eq!(todo, [('F', 9)]);
+        assert_eq!(skipped, [('E', "occupied".to_owned())]);
     }
 
     #[test]
