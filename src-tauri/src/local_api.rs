@@ -25,7 +25,13 @@
 //!   `"allow_duplicates": true` keeps a track listed more than once.
 //!   `"folder": "..."` puts it into that top-level folder instead, made by the same edit when there is none; the name then has
 //!   to be free inside the folder (409), and a top-level playlist called like the folder is refused (409). The answer adds
-//!   `folder` and `folder_id`.
+//!   `folder` and `folder_id`. `"folder": ["extras", "Double Possibilities"]` is a path from the top (`playlist_folder_paths`):
+//!   each folder inside the one before, the missing ones made by the same edit, and a top-level `extras` made first of the top
+//!   level, above the user's own lists. A name can hold a slash, which is why a path is a list.
+//! - `POST /v1/playlists/{id}/move` with `{"folder": ["extras"], "index": 0}` (`playlist_move`): moves a playlist, a folder or an
+//!   intelligent playlist into that folder path (made when missing; `null` or no `folder`: the top level), at `index` among its
+//!   children or at the end. Refused (409) into itself or below itself, and onto a node of the same name. The same recorded edit
+//!   as the interface's Move Playlist, so Undo moves it back (a folder it made stays). Answers `id`, `name` and `folder_id`.
 //! - `DELETE /v1/playlists/{id}`: deletes one plain playlist (never a folder or an intelligent playlist), the same recorded edit as
 //!   the interface's Delete Playlist, so Undo brings it back. Its tracks stay in the collection.
 //! - `POST /v1/tracks/{id}/grid` with `{"edits": [{"kind": "tempo", "bpmX100": 17400, "anchorMs": 1294}, {"kind": "nudge", "ms": -180}]}`,
@@ -58,7 +64,7 @@ pub const WRITE_ENV: &str = "RBXPORT_API_WRITE";
 pub const TOKEN_FILE_ENV: &str = "RBXPORT_API_TOKEN_FILE";
 
 /// What a client has to know about before it relies on it: see `GET /v1/status`.
-const FEATURES: &[&str] = &["playlist_folders"];
+const FEATURES: &[&str] = &["playlist_folders", "playlist_folder_paths", "playlist_move"];
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
@@ -247,6 +253,7 @@ fn route(request: &Request, app: &AppHandle, allow_write: bool) -> Reply {
         ("GET", ["v1", "playlists", id]) => playlist(&state, id),
         ("POST", ["v1", "playlists", id, "tracks"]) => add_tracks(app, &state, id, &request.body, allow_write),
         ("POST", ["v1", "playlists"]) => create_playlist(app, &state, &request.body, allow_write),
+        ("POST", ["v1", "playlists", id, "move"]) => move_playlist(app, &state, id, &request.body, allow_write),
         ("DELETE", ["v1", "playlists", id]) => delete_playlist(app, &state, id, allow_write),
         ("POST", ["v1", "tracks", "import"]) => import_track(app, &request.body, allow_write),
         ("GET", ["v1", "tracks", id, "cues"]) => track_cues(&state, id),
@@ -347,44 +354,121 @@ fn parse_new_playlist(body: &[u8]) -> Result<(String, Vec<String>), String> {
     Ok((name.to_owned(), ids))
 }
 
-/// The optional `"folder"` of `POST /v1/playlists`: a top-level folder's name, as strict as a playlist name. Absent or null: none.
-fn parse_folder(body: &[u8]) -> Result<Option<String>, String> {
+/// Most levels of a folder path: deeper than this is a mistake, not a tree.
+const MAX_FOLDER_DEPTH: usize = 6;
+
+/// The folder a request names: a path from the top, one name per level.
+#[derive(Debug, PartialEq, Eq)]
+struct FolderArg {
+    path: Vec<String>,
+    /// Sent as one string rather than a list: the reply gives it back the same way.
+    single: bool,
+}
+
+/// One folder name, as strict as a playlist name.
+fn folder_name(value: &Value) -> Option<String> {
+    let name = value.as_str()?.trim();
+    (!name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+
+/// The optional `"folder"` of `POST /v1/playlists` and of `.../move`: a top-level folder's name, or a list of names that is a path
+/// from the top, each folder inside the one before (a name can hold a slash, so a path is not one string). Absent or null: none.
+fn parse_folder(body: &[u8]) -> Result<Option<FolderArg>, String> {
     let parsed: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON".to_owned())?;
+    let bad = || {
+        format!("\"folder\" must be a folder name, or a list of 1 to {MAX_FOLDER_DEPTH} names, each 1 to 200 characters with no control characters")
+    };
     match parsed.get("folder") {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => match value.as_str().map(str::trim) {
-            Some(name) if !name.is_empty() && name.chars().count() <= 200 && !name.chars().any(char::is_control) => Ok(Some(name.to_owned())),
-            _ => Err("\"folder\" must be 1 to 200 characters, with no control characters".to_owned()),
-        },
+        Some(Value::Array(names)) if (1..=MAX_FOLDER_DEPTH).contains(&names.len()) => {
+            let path: Option<Vec<String>> = names.iter().map(folder_name).collect();
+            path.map(|path| Some(FolderArg { path, single: false })).ok_or_else(bad)
+        }
+        Some(value) => folder_name(value).map(|name| Some(FolderArg { path: vec![name], single: true })).ok_or_else(bad),
     }
 }
 
-/// Where a new playlist called `name` may go: the top level, or the top-level folder `folder`. The library does not refuse a
-/// second playlist with the same name, and a retried request would silently make a copy: that is refused here.
-fn place_for(p: &rbl_index::Playlists, name: &str, folder: Option<&str>) -> Result<PlaylistPlace, String> {
+/// How far a folder path exists: the id of the deepest folder that does (`None`: the top level) and the names left to make below
+/// it. Names match without regard to case, among the children of the folder before. A playlist where a folder is wanted is refused.
+fn resolve_path(p: &rbl_index::Playlists, path: &[String]) -> Result<(Option<u64>, Vec<String>), String> {
+    let parent_of = |i: usize| p.parent.get(i).and_then(|&x| p.ids.get(x as usize)).copied();
+    let mut at: Option<u64> = None;
+    for (depth, name) in path.iter().enumerate() {
+        let found: Vec<usize> =
+            (0..p.ids.len()).filter(|&i| parent_of(i) == at && p.names.get(i).trim().eq_ignore_ascii_case(name)).collect();
+        if let Some(&i) = found.iter().find(|&&i| p.attribute.get(i).copied() == Some(rbl_index::ATTRIBUTE_FOLDER)) {
+            at = Some(p.ids[i]);
+        } else if found.is_empty() {
+            return Ok((at, path[depth..].to_vec()));
+        } else if depth == 0 {
+            return Err(format!("\"{name}\" is a top-level playlist, not a folder"));
+        } else {
+            return Err(format!("\"{name}\" is a playlist, not a folder"));
+        }
+    }
+    Ok((at, Vec::new()))
+}
+
+/// Where a new playlist called `name` may go: the top level, or the folder `folder` (a path from the top). The library does not
+/// refuse a second playlist with the same name, and a retried request would silently make a copy: that is refused here.
+fn place_for(p: &rbl_index::Playlists, name: &str, folder: Option<&[String]>) -> Result<PlaylistPlace, String> {
     let parent_of = |i: usize| p.parent.get(i).and_then(|&x| p.ids.get(x as usize)).copied();
     let called = |i: usize, wanted: &str| p.names.get(i).trim().eq_ignore_ascii_case(wanted);
-    let top_level = |wanted: &str| (0..p.ids.len()).filter(|&i| parent_of(i).is_none() && called(i, wanted)).collect::<Vec<_>>();
-    let Some(folder) = folder else {
-        return if top_level(name).is_empty() {
-            Ok(PlaylistPlace::Root)
-        } else {
+    let Some(path) = folder else {
+        return if (0..p.ids.len()).any(|i| parent_of(i).is_none() && called(i, name)) {
             Err(format!("a top-level playlist called \"{name}\" already exists"))
-        };
-    };
-    let found = top_level(folder);
-    let Some(&f) = found.iter().find(|&&i| p.attribute.get(i).copied() == Some(rbl_index::ATTRIBUTE_FOLDER)) else {
-        return if found.is_empty() {
-            Ok(PlaylistPlace::NewFolder(folder.to_owned()))
         } else {
-            Err(format!("\"{folder}\" is a top-level playlist, not a folder"))
+            Ok(PlaylistPlace::Root)
         };
     };
-    let id = p.ids[f];
+    let (at, missing) = resolve_path(p, path)?;
+    if !missing.is_empty() {
+        return Ok(PlaylistPlace::NewFolders { under: at.map(|id| id.to_string()), names: missing });
+    }
+    let Some(id) = at else { return Ok(PlaylistPlace::Root) };
     if (0..p.ids.len()).any(|i| parent_of(i) == Some(id) && called(i, name)) {
-        return Err(format!("a playlist called \"{name}\" already exists in \"{folder}\""));
+        return Err(format!("a playlist called \"{name}\" already exists in \"{}\"", path.join(" / ")));
     }
     Ok(PlaylistPlace::Folder(id.to_string()))
+}
+
+/// Where the node `node` may be moved to: the top level, or the folder `folder` (a path from the top, made when missing). Into
+/// itself or below itself is refused, and so is a place that already holds something of the same name (the library does not).
+fn move_place_for(p: &rbl_index::Playlists, node: usize, folder: Option<&[String]>) -> Result<PlaylistPlace, String> {
+    let parent_of = |i: usize| p.parent.get(i).and_then(|&x| p.ids.get(x as usize)).copied();
+    let name = p.names.get(node).trim();
+    let (at, missing) = match folder {
+        Some(path) => resolve_path(p, path)?,
+        None => (None, Vec::new()),
+    };
+    let mut above = at;
+    while let Some(id) = above {
+        if id == p.ids[node] {
+            return Err("that would put a folder inside itself".to_owned());
+        }
+        above = p.index_of(id).and_then(parent_of);
+    }
+    if !missing.is_empty() {
+        return Ok(PlaylistPlace::NewFolders { under: at.map(|id| id.to_string()), names: missing });
+    }
+    if (0..p.ids.len()).any(|i| i != node && parent_of(i) == at && p.names.get(i).trim().eq_ignore_ascii_case(name)) {
+        return Err(format!("something called \"{name}\" is already there"));
+    }
+    Ok(at.map_or(PlaylistPlace::Root, |id| PlaylistPlace::Folder(id.to_string())))
+}
+
+/// The optional `"index"` of `.../move`: the place among the new parent's children. Absent or null: the end.
+fn parse_index(body: &[u8]) -> Result<Option<usize>, String> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON".to_owned())?;
+    match parsed.get("index") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= 100_000)
+            .map(Some)
+            .ok_or_else(|| "\"index\" must be a whole number from 0 to 100000".to_owned()),
+    }
 }
 
 fn create_playlist<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, body: &[u8], allow_write: bool) -> Reply {
@@ -408,7 +492,7 @@ fn create_playlist<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppStat
     if !unknown.is_empty() {
         return (404, json!({ "error": "unknown track ids", "unknown": unknown }));
     }
-    let place = match place_for(&library.playlists(), &name, folder.as_deref()) {
+    let place = match place_for(&library.playlists(), &name, folder.as_ref().map(|f| f.path.as_slice())) {
         Ok(place) => place,
         Err(message) => return fail(409, message),
     };
@@ -419,10 +503,41 @@ fn create_playlist<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppStat
             tracing::info!(playlist = %id, tracks = ids.len(), "local API created a playlist");
             let mut reply = json!({ "ok": true, "id": id, "name": name, "tracks": ids.len() });
             if let (Some(folder), Some(folder_id)) = (folder, folder_id) {
-                reply["folder"] = folder.into();
+                reply["folder"] = if folder.single { folder.path[0].clone().into() } else { json!(folder.path) };
                 reply["folder_id"] = folder_id.into();
             }
             (200, reply)
+        }
+        Err(e) => (409, json!({ "error": e.message })),
+    }
+}
+
+/// `POST /v1/playlists/{id}/move`: a playlist, folder or intelligent playlist into a folder path (made when missing), or the top.
+fn move_playlist<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, id: &str, body: &[u8], allow_write: bool) -> Reply {
+    if !allow_write {
+        return fail(403, format!("writes are off; start rbxport with {WRITE_ENV}=1"));
+    }
+    let folder = match parse_folder(body) {
+        Ok(folder) => folder,
+        Err(message) => return fail(400, message),
+    };
+    let index = match parse_index(body) {
+        Ok(index) => index,
+        Err(message) => return fail(400, message),
+    };
+    let Ok(library) = state.library() else { return fail(503, "the library has not finished loading yet") };
+    let (name, place) = {
+        let p = library.playlists();
+        let Some(node) = find_playlist(&p, id) else { return fail(404, "no such playlist") };
+        match move_place_for(&p, node, folder.as_ref().map(|f| f.path.as_slice())) {
+            Ok(place) => (p.names.get(node).to_owned(), place),
+            Err(message) => return fail(409, message),
+        }
+    };
+    match tauri::async_runtime::block_on(crate::commands::move_playlist_to(app.clone(), app.state(), id.to_owned(), place, index)) {
+        Ok(folder_id) => {
+            tracing::info!(playlist = id, ?folder_id, "local API moved a playlist");
+            (200, json!({ "ok": true, "id": id, "name": name, "folder_id": folder_id }))
         }
         Err(e) => (409, json!({ "error": e.message })),
     }
@@ -767,9 +882,37 @@ mod tests {
     fn the_folder_of_a_new_playlist_is_optional_and_as_strict_as_a_name() {
         assert_eq!(parse_folder(br#"{"name": "x"}"#).unwrap(), None);
         assert_eq!(parse_folder(br#"{"folder": null}"#).unwrap(), None);
-        assert_eq!(parse_folder(br#"{"folder": " Like him / her "}"#).unwrap(), Some("Like him / her".to_owned()));
-        for bad in [&br#"{"folder": ""}"#[..], br#"{"folder": "  "}"#, br#"{"folder": 7}"#, br#"{"folder": "a\u0007b"}"#, b"not json"] {
+        let one = |name: &str| Some(FolderArg { path: vec![name.to_owned()], single: true });
+        assert_eq!(parse_folder(br#"{"folder": " Like him / her "}"#).unwrap(), one("Like him / her"));
+        // A list is a path from the top, and a name in it can hold a slash.
+        assert_eq!(
+            parse_folder(br#"{"folder": [" extras ", "Like him / her"]}"#).unwrap(),
+            Some(FolderArg { path: vec!["extras".to_owned(), "Like him / her".to_owned()], single: false })
+        );
+        let too_deep = format!(r#"{{"folder": [{}]}}"#, [r#""a""#; MAX_FOLDER_DEPTH + 1].join(","));
+        for bad in [
+            &br#"{"folder": ""}"#[..],
+            br#"{"folder": "  "}"#,
+            br#"{"folder": 7}"#,
+            br#"{"folder": "a\u0007b"}"#,
+            br#"{"folder": []}"#,
+            br#"{"folder": ["a", ""]}"#,
+            br#"{"folder": ["a", 7]}"#,
+            br#"{"folder": {"a": 1}}"#,
+            too_deep.as_bytes(),
+            b"not json",
+        ] {
             assert!(parse_folder(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn the_place_of_a_move_is_an_index_or_the_end() {
+        assert_eq!(parse_index(br"{}").unwrap(), None);
+        assert_eq!(parse_index(br#"{"index": null}"#).unwrap(), None);
+        assert_eq!(parse_index(br#"{"index": 0}"#).unwrap(), Some(0));
+        for bad in [&br#"{"index": -1}"#[..], br#"{"index": 1.5}"#, br#"{"index": "0"}"#, br#"{"index": 100001}"#] {
+            assert!(parse_index(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
     }
 
@@ -841,7 +984,126 @@ mod tests {
         assert_eq!(status, 403);
         let (status, reply) = super::status(&state, true);
         assert_eq!(status, 200);
-        assert_eq!(reply["features"], json!(["playlist_folders"]));
+        assert_eq!(reply["features"], json!(["playlist_folders", "playlist_folder_paths", "playlist_move"]));
+    }
+
+    /// The names of the top level in the order the tree shows them.
+    fn top_level(state: &AppState) -> Vec<String> {
+        let library = state.library().unwrap();
+        let p = library.playlists();
+        let mut roots: Vec<(u32, usize)> = (0..p.ids.len()).filter(|&i| p.parent[i] == rbl_index::NO_ID).map(|i| (p.seq[i], i)).collect();
+        roots.sort_unstable();
+        roots.into_iter().map(|(_, i)| p.names.get(i).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_playlist_can_go_into_a_path_of_folders_with_extras_first_of_the_top_level() {
+        let (_dir, app) = app_over_fixture();
+        let state = app.state::<Arc<AppState>>();
+        let ids: Vec<String> = state.library().unwrap().ids.iter().take(3).map(ToString::to_string).collect();
+        let create = |body: Value| create_playlist(app.handle(), &state, body.to_string().as_bytes(), true);
+        let before = top_level(&state);
+        assert!(!before.is_empty() && !before.iter().any(|n| n == "extras"), "{before:?}");
+        let folders_before = tree(&state).iter().filter(|n| n.3 == "folder").count();
+
+        let (status, reply) = create(json!({ "name": "Rated GOOD", "folder": ["extras", "Double Possibilities"], "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["folder"], json!(["extras", "Double Possibilities"]));
+        let inner = reply["folder_id"].as_str().unwrap().to_owned();
+        // `extras` is made first of the top level, above what was there.
+        let after = top_level(&state);
+        assert_eq!(after[0], "extras", "{after:?}");
+        assert_eq!(&after[1..], &before[..]);
+        let nodes = tree(&state);
+        let extras = nodes.iter().find(|n| n.1 == "extras").unwrap().clone();
+        assert_eq!((extras.2.clone(), extras.3.as_str()), (None, "folder"));
+        let made = nodes.iter().find(|n| n.0 == inner).unwrap();
+        assert_eq!((made.1.as_str(), made.2.as_deref(), made.3.as_str()), ("Double Possibilities", Some(extras.0.as_str()), "folder"));
+
+        // The next list goes into the same folders, found whatever the case, and nothing is made twice.
+        let (status, reply) = create(json!({ "name": "Rated BAD", "folder": ["EXTRAS", "double possibilities"], "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["folder_id"].as_str(), Some(inner.as_str()));
+        assert_eq!(tree(&state).iter().filter(|n| n.3 == "folder").count(), folders_before + 2);
+        // A second folder inside `extras` leaves `extras` where it is.
+        let (status, reply) = create(json!({ "name": "Noisia", "folder": ["extras", "Like him / her"], "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(top_level(&state)[0], "extras");
+        assert_eq!(tree(&state).iter().filter(|n| n.1 == "extras").count(), 1);
+
+        // A name taken in it is refused; a playlist where a folder is wanted is not a folder; nothing is written.
+        let written = tree(&state).len();
+        let (status, _) = create(json!({ "name": "rated good", "folder": ["extras", "Double Possibilities"], "tracks": ids }));
+        assert_eq!(status, 409);
+        let (status, _) = create(json!({ "name": "x", "folder": ["Playlist 1", "inner"], "tracks": ids }));
+        assert_eq!(status, 409);
+        let (status, _) = create(json!({ "name": "x", "folder": ["extras", "Double Possibilities", "Rated GOOD"], "tracks": ids }));
+        assert_eq!(status, 409);
+        assert_eq!(tree(&state).len(), written);
+        // The one-string form still means one top-level folder, and a string reply comes back as a string.
+        let (status, reply) = create(json!({ "name": "y", "folder": "extras", "tracks": ids }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(reply["folder"], "extras");
+        assert_eq!(top_level(&state)[0], "extras");
+    }
+
+    #[test]
+    fn a_playlist_or_folder_can_be_moved_into_extras_and_back() {
+        let (_dir, app) = app_over_fixture();
+        let state = app.state::<Arc<AppState>>();
+        let ids: Vec<String> = state.library().unwrap().ids.iter().take(3).map(ToString::to_string).collect();
+        let create = |body: Value| create_playlist(app.handle(), &state, body.to_string().as_bytes(), true);
+        let go = |id: &str, body: Value| move_playlist(app.handle(), &state, id, body.to_string().as_bytes(), true);
+        let before = top_level(&state);
+
+        let (_, reply) = create(json!({ "name": "Noisia", "folder": "Like him / her", "tracks": ids }));
+        let (folder, list) = (reply["folder_id"].as_str().unwrap().to_owned(), reply["id"].as_str().unwrap().to_owned());
+        let parent_of = |id: &str| tree(&state).into_iter().find(|n| n.0 == id).unwrap().2;
+
+        // The folder goes into `extras`, which is made on the way and is first of the top level; its list goes with it.
+        let (status, reply) = go(&folder, json!({ "folder": ["extras"] }));
+        assert_eq!(status, 200, "{reply}");
+        let extras = reply["folder_id"].as_str().unwrap().to_owned();
+        assert_eq!(reply["name"], "Like him / her");
+        assert_eq!(parent_of(&folder).as_deref(), Some(extras.as_str()));
+        assert_eq!(parent_of(&list).as_deref(), Some(folder.as_str()));
+        assert_eq!(top_level(&state)[0], "extras");
+        assert_eq!(&top_level(&state)[1..], &before[..]);
+
+        // A plain playlist goes in as well, into a folder made inside `extras`, at the front.
+        let (_, reply) = create(json!({ "name": "Newest", "tracks": ids }));
+        let newest = reply["id"].as_str().unwrap().to_owned();
+        let (status, reply) = go(&newest, json!({ "folder": ["extras", "Auto"], "index": 0 }));
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(parent_of(&newest), reply["folder_id"].as_str().map(ToOwned::to_owned));
+        assert_eq!(top_level(&state)[0], "extras", "extras is made once");
+        assert_eq!(tree(&state).iter().filter(|n| n.1 == "extras").count(), 1);
+
+        // Refused: into itself or below itself, onto a node of the same name, a node that is not there, a bad index.
+        let (status, _) = go(&extras, json!({ "folder": ["extras", "Like him / her"] }));
+        assert_eq!(status, 409, "below itself");
+        let (status, _) = go(&extras, json!({ "folder": ["extras"] }));
+        assert_eq!(status, 409, "into itself");
+        let (_, reply) = create(json!({ "name": "noisia", "tracks": ids }));
+        let twin = reply["id"].as_str().unwrap().to_owned();
+        let (status, _) = go(&twin, json!({ "folder": ["extras", "Like him / her"] }));
+        assert_eq!(status, 409, "the same name in the same folder, whatever the case");
+        assert_eq!(parent_of(&twin), None, "and it stayed where it was");
+        assert_eq!(go("999999", json!({ "folder": ["extras"] })).0, 404);
+        assert_eq!(go(&newest, json!({ "folder": ["extras"], "index": -1 })).0, 400);
+        assert_eq!(go(&newest, json!({ "folder": [] })).0, 400);
+        assert_eq!(move_playlist(app.handle(), &state, &newest, br#"{"folder": ["extras"]}"#, false).0, 403);
+
+        // Back to the top level, in front: no `folder` is the top.
+        let (status, reply) = go(&folder, json!({ "index": 0 }));
+        assert_eq!(status, 200, "{reply}");
+        assert!(reply["folder_id"].is_null());
+        assert_eq!(parent_of(&folder), None);
+        assert_eq!(top_level(&state)[0], "Like him / her");
+
+        // It is the interface's own Move Playlist, so Undo takes it back.
+        tauri::async_runtime::block_on(crate::commands::undo_edit(app.handle().clone(), app.state())).unwrap();
+        assert_eq!(parent_of(&folder).as_deref(), Some(extras.as_str()), "undone: back inside extras");
     }
 
     #[test]

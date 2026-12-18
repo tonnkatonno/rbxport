@@ -278,15 +278,43 @@ pub async fn create_playlist_with_tracks<R: tauri::Runtime>(
     create_playlist_made(app, state, name, tracks, false, PlaylistPlace::Root).await.map(|(generation, _, _)| generation)
 }
 
-/// Where [`create_playlist_made`] puts the new playlist.
+/// The top-level folder the generated lists live in (the searcher's, the newest-tracks list). One made at the top level under
+/// this name goes first, above the user's own lists.
+pub(crate) const EXTRAS_FOLDER: &str = "extras";
+
+/// Where [`create_playlist_made`] puts the new playlist, or the local API's move puts a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlaylistPlace {
     /// The top level.
     Root,
     /// Inside the folder with this id.
     Folder(String),
-    /// Inside a new top-level folder of this name, made by the same edit.
-    NewFolder(String),
+    /// Inside folders made by the same edit: `names[0]` inside the folder `under` (the top level when `None`), each next one
+    /// inside the one before.
+    NewFolders { under: Option<String>, names: Vec<String> },
+}
+
+impl PlaylistPlace {
+    /// Makes the folders the place needs and answers the id of the folder it is: `None` for the top level. A top-level folder
+    /// called [`EXTRAS_FOLDER`] is put first among the top level as it is made.
+    pub(crate) fn make(self, w: &mut rbl_db::write::Writer) -> Result<Option<String>, rbl_db::DbError> {
+        let root = rbl_db::write::ROOT;
+        match self {
+            Self::Root => Ok(None),
+            Self::Folder(id) => Ok(Some(id)),
+            Self::NewFolders { under, names } => {
+                let mut parent = under.unwrap_or_else(|| root.to_owned());
+                for name in &names {
+                    let id = w.create_folder(name, &parent)?;
+                    if parent == root && name.trim().eq_ignore_ascii_case(EXTRAS_FOLDER) {
+                        w.move_to(&id, root, Some(0))?;
+                    }
+                    parent = id;
+                }
+                Ok((parent != root).then_some(parent))
+            }
+        }
+    }
 }
 
 /// [`create_playlist_with_tracks`] that also says which playlist it made (and in which folder): the local API answers with
@@ -310,11 +338,7 @@ pub(crate) async fn create_playlist_made<R: tauri::Runtime>(
     let made = Arc::new(parking_lot::Mutex::new(None::<(String, Option<String>)>));
     let kept = Arc::clone(&made);
     let generation = edit(app, state, "create_playlist_with_tracks", Touched::Playlists, move |w| {
-        let folder = match place {
-            PlaylistPlace::Root => None,
-            PlaylistPlace::Folder(id) => Some(id),
-            PlaylistPlace::NewFolder(folder) => Some(w.create_folder(&folder, rbl_db::write::ROOT)?),
-        };
+        let folder = place.make(w)?;
         let id = w.create_playlist(&name, folder.as_deref().unwrap_or(rbl_db::write::ROOT))?;
         w.add_tracks_allowing(&id, &tracks, allow_duplicates)?;
         *kept.lock() = Some((id, folder));

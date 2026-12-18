@@ -3933,6 +3933,27 @@ pub async fn move_playlist<R: tauri::Runtime>(
     }).await
 }
 
+/// [`move_playlist`] for the local API: the new parent may be folders still to be made, by the same edit. Answers the id of the
+/// folder the node went into (`None`: the top level). Undo moves the node back; folders it made stay.
+pub(crate) async fn move_playlist_to<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    place: crate::next_window::PlaylistPlace,
+    index: Option<usize>,
+) -> AppResult<Option<String>> {
+    let went = Arc::new(parking_lot::Mutex::new(None::<String>));
+    let kept = Arc::clone(&went);
+    recorded_edit(app, state, "move_playlist", Touched::Playlists, "Move Playlist", move |w| {
+        let parent = place.make(w)?;
+        let (_, edit) = w.move_with_undo(&id, parent.as_deref().unwrap_or(rbl_db::write::ROOT), index)?;
+        *kept.lock() = parent;
+        Ok(LibraryEdit::MovePlaylist(edit))
+    }).await?;
+    let folder = went.lock().take();
+    Ok(folder)
+}
+
 /// Sort Items on a folder, or on the Playlists heading (`folder` is
 /// `"root"`): its children in name order, by the collator rekordbox uses for
 /// `language` (the app's UI language), as one Undo step.

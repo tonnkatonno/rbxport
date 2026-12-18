@@ -26,6 +26,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [Waveform scrubbing](user/waveform-scrubbing.md): drag behavior and its audio filter.
 - [Tag into a playlist from a player](user/link-tag-playlist.md): experimental, the TAG TRACK/REMOVE button of a linked player also fills a playlist.
 - [My Tag on a folder, the tag filter and newest tracks](user/newest-tracks-and-my-tags.md): tag every track of a folder, filter by tags with AND / OR / NOT, and a newest-first intelligent playlist.
+- [The extras folder](user/extras-folder.md): the folder at the top of the tree where the lists made for you are kept.
 - [A folder as one list on a player](user/link-folder-as-list.md): the first row of a folder's menu on a linked player lists everything below the folder.
 - [AppleScript](user/applescript.md): macOS automation, objects, commands, and examples.
 - [Nix](user/nix.md): installing, running, developing, and removing the flake.

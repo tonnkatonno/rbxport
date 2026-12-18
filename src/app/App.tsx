@@ -94,6 +94,7 @@ import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, pruneTagPicks, toSpecFilter, type FilterState } from "@/lib/trackFilter";
 import { findTags } from "@/lib/myTags";
+import { EXTRAS_FOLDER, ensureExtras, findInExtras } from "@/lib/extras";
 import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
@@ -1588,7 +1589,7 @@ function AppBody() {
   // an existing playlist's, read from the backend first. `newest` is whether
   // the list is listed newest first.
   const [smartEditor, setSmartEditor] = useState<
-    | { mode: "create"; parent: string; name: string; rule: SmartRule; newest: boolean }
+    | { mode: "create"; parent: string; name: string; rule: SmartRule; newest: boolean; extras?: boolean }
     | { mode: "edit"; id: string; name: string; rule: SmartRule; newest: boolean }
     | null
   >(null);
@@ -1650,6 +1651,8 @@ function AppBody() {
             conditions: [{ property: "myTag", operator: "9", left: findTags(categories, "minimal")[0]?.id ?? "", right: "", unit: "" }],
           },
           newest: true,
+          // Made in the extras folder, wherever the row was clicked.
+          extras: true,
         });
       })();
     },
@@ -1689,7 +1692,16 @@ function AppBody() {
         const saved = await writeNow(async (backend) => {
           if (editing.mode === "create") {
             const before = new Set((await backend.playlistTree()).map((node) => node.id));
-            await backend.edits.createSmartPlaylist(name, editing.parent, rule);
+            let parent = editing.parent;
+            if (editing.extras) {
+              // The extras folder holds the lists that are made for the user: made first of the top level when there is
+              // none, and a second list of the same name is not made in it.
+              if (findInExtras(await backend.playlistTree(), name) !== null) {
+                throw new Error(`The ${EXTRAS_FOLDER} folder already has a list called ${name}.`);
+              }
+              parent = await ensureExtras(backend);
+            }
+            await backend.edits.createSmartPlaylist(name, parent, rule);
             // The backend answers with the generation and not the id: the
             // new playlist is the intelligent one the tree gained.
             if (newest) {

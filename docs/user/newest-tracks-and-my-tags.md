@@ -60,7 +60,9 @@ Right-click **Playlists**, a folder or a playlist and choose **Create Newest
 Tracks Playlist**. The intelligent playlist editor opens with the name
 `Newest`, the rule **My Tag does not contain** `minimal` (when the library has
 a tag of that name; otherwise pick the tag to leave out, or change the rule),
-and **List the newest tracks first** ticked. Press OK.
+and **List the newest tracks first** ticked. Press OK. The list is made in the
+[extras folder](extras-folder.md), wherever you clicked; a second list of the
+same name is not made there.
 
 - It is an ordinary intelligent playlist, so it stays current by itself: a
   track you add or tag changes its place in the list the next time it opens,
