@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { TREE_ROOT, type Backend, type TreeNode } from "@/ipc/types";
-import { EXTRAS_FOLDER, ensureExtras, findExtras, findInExtras } from "./extras";
+import { EXTRAS_FOLDER, NEWEST_LIST, ensureExtras, findExtras, findInExtras, keepNewestList, newestRule } from "./extras";
 
 const node = (id: string, name: string, kind: TreeNode["kind"], depth: number): TreeNode => ({ id, name, kind, depth });
 
@@ -76,5 +76,131 @@ describe("ensureExtras", () => {
     expect(f.createFolder).toHaveBeenCalledWith(EXTRAS_FOLDER, TREE_ROOT);
     expect(f.movePlaylist).toHaveBeenCalledWith("90", TREE_ROOT, 0);
     expect(f.tree().map((n) => n.name).slice(2)).toEqual([EXTRAS_FOLDER, "Mix"]);
+  });
+});
+
+describe("newestRule", () => {
+  it("leaves out the tag when there is one", () => {
+    expect(newestRule("7")).toEqual({
+      logic: "all",
+      conditions: [{ property: "myTag", operator: "9", left: "7", right: "", unit: "" }],
+    });
+  });
+
+  it("admits every track with a day added when there is no tag, not none", () => {
+    // A rule with no conditions admits nothing; "after 1970" admits what was ever added.
+    expect(newestRule(undefined)).toEqual({
+      logic: "all",
+      conditions: [{ property: "stockDate", operator: "3", left: "1970-01-01", right: "", unit: "" }],
+    });
+  });
+});
+
+describe("keepNewestList", () => {
+  /**
+   * A backend over a tree that takes the edits `keepNewestList` makes: a folder
+   * goes last of the top level, a smart playlist last of its folder, a move
+   * to index 0 puts a node first of its new folder.
+   */
+  function fake(start: TreeNode[], tags: { id: string; name: string }[] | "fails" = []) {
+    let tree = start;
+    let next = 100;
+    const depthOf = (parent: string) => (parent === TREE_ROOT ? 1 : (tree.find((n) => n.id === parent)?.depth ?? 0) + 1);
+    /** Puts `node` first or last among `parent`'s children, with what is under it (a folder's contents) following. */
+    const place = (node: TreeNode, parent: string, first: boolean) => {
+      const at = tree.findIndex((n) => n.id === node.id);
+      const carried = at < 0 ? [node] : [tree[at]!, ...tree.slice(at + 1).filter((_, k, all) => all.slice(0, k + 1).every((m) => m.depth > node.depth))];
+      const rest = tree.filter((n) => !carried.includes(n));
+      const depth = depthOf(parent);
+      const shifted = carried.map((n) => ({ ...n, depth: n.depth - node.depth + depth }));
+      let index: number;
+      if (parent === TREE_ROOT) {
+        const heading = rest.findIndex((n) => n.kind === "collection");
+        index = first ? heading + 1 : rest.length;
+      } else {
+        const p = rest.findIndex((n) => n.id === parent);
+        let end = p + 1;
+        while (end < rest.length && rest[end]!.depth > rest[p]!.depth) end += 1;
+        index = first ? p + 1 : end;
+      }
+      tree = [...rest.slice(0, index), ...shifted, ...rest.slice(index)];
+    };
+    const createFolder = vi.fn((name: string, parent: string) => {
+      const made = node(`f${next++}`, name, "folder", 1);
+      place(made, parent, false);
+      return Promise.resolve(1);
+    });
+    const createSmartPlaylist = vi.fn((name: string, parent: string) => {
+      place(node(`s${next++}`, name, "smartPlaylist", 1), parent, false);
+      return Promise.resolve(1);
+    });
+    const movePlaylist = vi.fn((id: string, parent: string, index?: number) => {
+      place(tree.find((n) => n.id === id)!, parent, index === 0);
+      return Promise.resolve({} as never);
+    });
+    const backend = {
+      playlistTree: () => Promise.resolve(tree),
+      trackLookups: () => (tags === "fails"
+        ? Promise.reject(new Error("no tags"))
+        : Promise.resolve({ myTagCategories: [{ id: "c1", name: "Genre", tags: tags.map((t) => ({ ...t, order: 0 })) }] } as never)),
+      edits: { createFolder, createSmartPlaylist, movePlaylist },
+    } as unknown as Pick<Backend, "playlistTree" | "trackLookups" | "edits">;
+    return { backend, createFolder, createSmartPlaylist, movePlaylist, names: () => tree.slice(2).map((n) => `${"  ".repeat(n.depth - 1)}${n.name}`) };
+  }
+
+  it("does nothing when extras already has a list called Newest, of any kind", async () => {
+    for (const kind of ["smartPlaylist", "playlist"] as const) {
+      const f = fake([...HEAD, node("2", "extras", "folder", 1), node("3", "newest", kind, 2)]);
+      expect(await keepNewestList(f.backend, [])).toEqual({ kind: "present" });
+      expect(f.createFolder).not.toHaveBeenCalled();
+      expect(f.createSmartPlaylist).not.toHaveBeenCalled();
+      expect(f.movePlaylist).not.toHaveBeenCalled();
+    }
+  });
+
+  it("makes extras first of the top level and the list in it, leaving out the minimal tag", async () => {
+    const f = fake([...HEAD, node("1", "Mix", "playlist", 1)], [{ id: "7", name: "Minimal" }]);
+    const outcome = await keepNewestList(f.backend, []);
+    expect(outcome).toMatchObject({ kind: "made", said: "Created Newest in the extras folder." });
+    expect(f.createSmartPlaylist).toHaveBeenCalledWith(NEWEST_LIST, "f100", newestRule("7"));
+    expect(f.names()).toEqual(["extras", "  Newest", "Mix"]);
+    expect("id" in outcome && outcome.id).toBe("s101");
+  });
+
+  it("makes the list without the tag when the library has none, and says so", async () => {
+    const f = fake([...HEAD], [{ id: "9", name: "Warm" }]);
+    const outcome = await keepNewestList(f.backend, []);
+    expect(f.createSmartPlaylist).toHaveBeenCalledWith(NEWEST_LIST, expect.any(String), newestRule(undefined));
+    expect(outcome.kind === "made" && outcome.said).toContain("No My Tag called minimal yet");
+  });
+
+  it("makes the list too when the tags cannot be read", async () => {
+    const f = fake([...HEAD], "fails");
+    expect((await keepNewestList(f.backend, [])).kind).toBe("made");
+    expect(f.createSmartPlaylist).toHaveBeenCalledWith(NEWEST_LIST, expect.any(String), newestRule(undefined));
+  });
+
+  it("puts the new list first in an extras that holds other things already", async () => {
+    const f = fake([...HEAD, node("2", "extras", "folder", 1), node("3", "Double Possibilities", "folder", 2), node("4", "Rated GOOD", "playlist", 3)], [{ id: "7", name: "minimal" }]);
+    const outcome = await keepNewestList(f.backend, []);
+    expect(outcome.kind).toBe("made");
+    expect(f.createFolder).not.toHaveBeenCalled();
+    expect(f.movePlaylist).toHaveBeenCalledTimes(1);
+    expect(f.names()).toEqual(["extras", "  Newest", "  Double Possibilities", "    Rated GOOD"]);
+  });
+
+  it("moves in the Newest list that was made earlier and listed newest first, not making a second", async () => {
+    const f = fake([...HEAD, node("1", "Mix", "playlist", 1), node("5", "Newest", "smartPlaylist", 1)]);
+    const outcome = await keepNewestList(f.backend, ["5"]);
+    expect(outcome).toEqual({ kind: "moved", id: "5", said: "Moved Newest into the extras folder." });
+    expect(f.createSmartPlaylist).not.toHaveBeenCalled();
+    expect(f.names()).toEqual(["extras", "  Newest", "Mix"]);
+  });
+
+  it("does not take for its own a Newest that was not made that way, or a plain playlist of that name", async () => {
+    const f = fake([...HEAD, node("5", "Newest", "smartPlaylist", 1), node("6", "newest", "playlist", 1)]);
+    const outcome = await keepNewestList(f.backend, []);
+    expect(outcome.kind).toBe("made");
+    expect(f.names()).toEqual(["extras", "  Newest", "Newest", "newest"]);
   });
 });

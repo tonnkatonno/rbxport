@@ -15,7 +15,7 @@ const held = vi.hoisted(() => {
   };
 });
 vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve(held.backend) }));
-vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false, playerTagPlaylist: null, ...held.dj } }, update: held.update }) }));
+vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false, playerTagPlaylist: null, keepNewestList: true, ...held.dj } }, update: held.update }) }));
 const off: LinkStatus = { on: false, problem: null, interface: null, interfaces: [], players: [], master: false, masterBpm: 120, state: "off", number: null };
 const blocked = { ...off, problem: "rekordbox is running and holds the link ports. Quit it to turn LINK on." };
 let host: HTMLDivElement;
@@ -101,6 +101,16 @@ it("offers automatic LINK joining and saves it as an opt-in", async () => {
   expect(toggle?.checked).toBe(false);
   act(() => toggle?.click());
   expect(held.update).toHaveBeenCalledWith("djSystem", { autoJoinLink: true });
+});
+
+it("offers keeping the Newest list in the extras folder, on, and saves turning it off", async () => {
+  held.backend.linkStatus.mockResolvedValue(off);
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  const toggle = [...host.querySelectorAll<HTMLInputElement>('input[role="switch"]')]
+    .find((input) => input.parentElement?.textContent?.includes("Keep a Newest list in the extras folder"));
+  expect(toggle?.checked).toBe(true);
+  act(() => toggle?.click());
+  expect(held.update).toHaveBeenCalledWith("djSystem", { keepNewestList: false });
 });
 
 it("says where the stems are on the link, or why there are none", async () => {

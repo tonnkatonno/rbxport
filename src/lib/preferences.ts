@@ -253,6 +253,13 @@ export interface DjSystemPreferences {
    * good for the library they were made in.
    */
   newestFirstPlaylists: string[];
+  /**
+   * At start, make the Newest list in the extras folder when there is none
+   * (and take an earlier Newest list of the same make into it): every track
+   * not tagged "minimal", newest first. Off for someone who deleted it on
+   * purpose.
+   */
+  keepNewestList: boolean;
 }
 
 export const UPDATE_FREQUENCIES = ["start", "daily", "weekly"] as const;
@@ -437,6 +444,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     linkKeySort: "musical",
     playerTagPlaylist: null,
     newestFirstPlaylists: [],
+    keepNewestList: true,
   },
   usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
   advanced: {
@@ -624,6 +632,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       linkInterface: typeof dj.linkInterface === "string" && dj.linkInterface !== "" ? dj.linkInterface : null,
       playerTagPlaylist: typeof dj.playerTagPlaylist === "string" && dj.playerTagPlaylist !== "" ? dj.playerTagPlaylist : null,
       newestFirstPlaylists: [...new Set(strings(dj.newestFirstPlaylists))],
+      keepNewestList: bool(dj.keepNewestList, d.djSystem.keepNewestList),
     },
     advanced: {
       relocateFolders: strings(advanced.relocateFolders),

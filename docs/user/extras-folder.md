@@ -9,6 +9,21 @@ the lists of a set). Keeping them there leaves your own tree tidy.
 
 ## How it gets there
 
+- **At start** RBX makes sure `extras` holds a list called **Newest**: an
+  intelligent playlist of every track not tagged `minimal`, the newest on top
+  (the same list **Create Newest Tracks Playlist** makes). It is worked out
+  each time you open it, so a track added later is in it and nothing has to be
+  made again. The folder is made at the top when there is none.
+  - If you made a Newest list with **Create Newest Tracks Playlist** before, it
+    is moved into `extras` instead of making a second one.
+  - A list called Newest that is already in `extras` is left as it is.
+  - If the library has no My Tag called `minimal` yet, the list is made without
+    it and holds every track; edit its rule once you have tagged them.
+  - Nothing is made in a library that is read-only (rekordbox is running, or
+    Library Protection is on) or has no tracks.
+  - Turn it off in **Preferences › Link › Keep a Newest list in the extras
+    folder** if you delete the list on purpose, or it comes back at the next
+    start.
 - **Create Newest Tracks Playlist** makes the folder when there is none and
   puts the list into it.
 - The searcher asks the local API for a folder path such as `extras` ›

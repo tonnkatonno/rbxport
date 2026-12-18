@@ -159,6 +159,17 @@ export function LinkPane() {
           <p className={styles.linkHelp}>{t("Turn on PRO DJ LINK automatically when a player or mixer is detected.")}</p>
         </div>
         <div className={styles.linkAutoJoin}>
+          <Toggle
+            label="Keep a Newest list in the extras folder"
+            checked={preferences.djSystem.keepNewestList}
+            onChange={(keepNewestList) => update("djSystem", { keepNewestList })}
+          />
+          <p className={styles.linkHelp}>
+            At start, make an intelligent playlist called <b>Newest</b> in the <b>extras</b> folder when there is none:
+            every track not tagged <b>minimal</b>, the newest on top. Turn this off if you delete the list on purpose.
+          </p>
+        </div>
+        <div className={styles.linkAutoJoin}>
           <strong>Tag into a playlist (experimental)</strong>
           <p className={styles.linkHelp}>
             Right-click a playlist in the tree and choose <b>Add Tracks Tagged on Players</b>. From then on the

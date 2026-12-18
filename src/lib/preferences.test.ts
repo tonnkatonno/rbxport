@@ -69,6 +69,12 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ djSystem: { newestFirstPlaylists: ["900000", "", 12, "900001", "900000"] } }).djSystem.newestFirstPlaylists)
       .toEqual(["900000", "900001"]);
   });
+  it("keeps the Newest list unless the switch is turned off", () => {
+    expect(DEFAULT_PREFERENCES.djSystem.keepNewestList).toBe(true);
+    expect(sanitisePreferences({ djSystem: {} }).djSystem.keepNewestList).toBe(true);
+    expect(sanitisePreferences({ djSystem: { keepNewestList: "no" } }).djSystem.keepNewestList).toBe(true);
+    expect(sanitisePreferences({ djSystem: { keepNewestList: false } }).djSystem.keepNewestList).toBe(false);
+  });
   it("leaves automatic analysis off unless it is explicitly enabled", () => {
     expect(DEFAULT_PREFERENCES.analysis.auto).toBe(false);
     expect(sanitisePreferences({ analysis: {} }).analysis.auto).toBe(false);

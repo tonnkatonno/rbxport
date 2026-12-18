@@ -62,7 +62,9 @@ Tracks Playlist**. The intelligent playlist editor opens with the name
 a tag of that name; otherwise pick the tag to leave out, or change the rule),
 and **List the newest tracks first** ticked. Press OK. The list is made in the
 [extras folder](extras-folder.md), wherever you clicked; a second list of the
-same name is not made there.
+same name is not made there. You do not have to do this by hand: at start RBX
+makes the list in `extras` when there is none, and moves one you made before
+into it (switch in Preferences › Link).
 
 - It is an ordinary intelligent playlist, so it stays current by itself: a
   track you add or tag changes its place in the list the next time it opens,

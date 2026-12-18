@@ -94,7 +94,7 @@ import type { QueueItem } from "@/lib/queue";
 import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, pruneTagPicks, toSpecFilter, type FilterState } from "@/lib/trackFilter";
 import { findTags } from "@/lib/myTags";
-import { EXTRAS_FOLDER, ensureExtras, findInExtras } from "@/lib/extras";
+import { EXTRAS_FOLDER, ensureExtras, findInExtras, keepNewestList } from "@/lib/extras";
 import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
@@ -1869,6 +1869,30 @@ function AppBody() {
     const alive = newestFirst.filter((id) => tree.some((node) => node.id === id && node.kind === "smartPlaylist"));
     if (alive.length !== newestFirst.length) prefs.update("djSystem", { newestFirstPlaylists: alive });
   }, [sessionReady, tree, newestFirst, prefs]);
+  // Once, at launch, with the switch on in Preferences › Link: the Newest list
+  // is in the extras folder, made there when there is none, and an earlier
+  // one from Create Newest Tracks Playlist is moved in rather than made
+  // twice. Not in a library that is read-only or has no tracks, and quiet
+  // when it cannot: the menu entry is still there.
+  const newestListKept = useRef(false);
+  const keepNewest = useEventCallback(async () => {
+    try {
+      const outcome = await keepNewestList(await getBackend(), newestFirst);
+      if (outcome.kind === "present") return;
+      await afterWrite(outcome.said);
+      // After the tree has it: a mark for a playlist the tree lacks is one
+      // that is cleaned away as stale.
+      markNewestFirst(outcome.id, true);
+    } catch {
+      // Nothing is made or moved: the next launch tries again.
+    }
+  });
+  useEffect(() => {
+    if (newestListKept.current || !sessionReady || summary === null) return;
+    newestListKept.current = true;
+    if (!stickDefaults.keepNewestList || readOnly || summary.trackCount === 0) return;
+    void keepNewest();
+  }, [sessionReady, summary, stickDefaults.keepNewestList, readOnly, keepNewest]);
   const railShortcuts = useMemo(
     () =>
       viewPrefs.shortcuts.flatMap((id) => {
