@@ -2403,6 +2403,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     onStemsProgress: (listener) => { stemsListeners.add(listener); return () => { stemsListeners.delete(listener); }; },
     // No decks in a browser, so no track a deck has played.
     onStemsAuto: () => () => {},
+    // No players in a browser either: nobody to tag a track.
+    setPlayerTagPlaylist: () => Promise.resolve(),
 
     // No windows in a browser: the shell draws the manager over itself.
     openReportWindow: () => wait(false),

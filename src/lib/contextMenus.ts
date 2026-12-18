@@ -52,6 +52,7 @@ export type TreeAction =
   | "rename"
   | "delete"
   | "addToShortcut"
+  | "tagFromPlayers"
   | "sortItems";
 
 /** The deck's ≡ menu: the choices it changes, and the one thing it does. */
@@ -242,11 +243,17 @@ export const MISSING_TRACK_MENU: readonly MenuRow<TrackAction>[] = [
  * out rather than greyed. There is no cloud library behind this app, so the
  * rows would promise a feature that is not coming, which is a different
  * thing from one not built yet.
+ *
+ * `tagging` is the one row that is this app's own, as Generate Stems is on a
+ * track's menu: whether a playlist is the one a player's TAG TRACK button also
+ * puts its track in (experimental). Left out, the menu is rekordbox's alone;
+ * an intelligent playlist takes no track by hand, so it never has the row.
  */
 export function treeMenu(
   kind: "playlist" | "smartPlaylist" | "folder" | "collection",
   devices: readonly MenuTarget[] = [],
   hasChildren = true,
+  tagging?: boolean,
 ): readonly MenuRow<TreeAction>[] {
   // Sort Items, on a folder and on the Playlists heading, only while there
   // is something under it: rekordbox leaves the row out of an empty one's
@@ -327,6 +334,10 @@ export function treeMenu(
     },
     SEPARATOR,
     { label: "Add To Shortcut", action: "addToShortcut" },
+    ...(tagging === undefined || smart ? [] : [
+      SEPARATOR,
+      { label: tagging ? "Stop Adding Tracks Tagged on Players" : "Add Tracks Tagged on Players", action: "tagFromPlayers" as const },
+    ]),
   ];
 }
 

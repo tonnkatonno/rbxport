@@ -5,12 +5,17 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { LinkStatus } from "@/ipc/types";
 import { LinkPane } from "./LinkPane";
 
-const held = vi.hoisted(() => ({
-  update: vi.fn(),
-  backend: { linkStatus: vi.fn(), onLinkStatus: vi.fn(), startLinkExport: vi.fn(), stopLinkExport: vi.fn() },
-}));
+const held = vi.hoisted(() => {
+  // What a test puts over the preferences' DJ system section.
+  const dj: { playerTagPlaylist?: string | null } = {};
+  return {
+    update: vi.fn(),
+    dj,
+    backend: { linkStatus: vi.fn(), onLinkStatus: vi.fn(), startLinkExport: vi.fn(), stopLinkExport: vi.fn() },
+  };
+});
 vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve(held.backend) }));
-vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false } }, update: held.update }) }));
+vi.mock("@/store/usePreferences", () => ({ usePreferencesContext: () => ({ preferences: { djSystem: { linkInterface: null, waveformColor: "rgb", waveformPosition: "left", overviewWaveform: "full", keyDisplay: "alphanumeric", linkKeySort: "musical", autoJoinLink: false, playerTagPlaylist: null, ...held.dj } }, update: held.update }) }));
 const off: LinkStatus = { on: false, problem: null, interface: null, interfaces: [], players: [], master: false, masterBpm: 120, state: "off", number: null };
 const blocked = { ...off, problem: "rekordbox is running and holds the link ports. Quit it to turn LINK on." };
 let host: HTMLDivElement;
@@ -21,6 +26,7 @@ beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   vi.useFakeTimers();
   vi.resetAllMocks();
+  held.dj = {};
   unsubscribe = vi.fn();
   held.backend.onLinkStatus.mockReturnValue(unsubscribe);
   host = document.createElement("div");
@@ -125,4 +131,20 @@ it("lists devices up to ID 100 and leaves out TC-SHOWKONTROL above it (issue #58
   expect(table?.textContent).not.toContain("TC-SHOWKONTROL");
   expect(table?.querySelectorAll("tbody tr")).toHaveLength(2);
   expect(host.querySelector("h4 span")?.textContent).toBe("2");
+});
+
+it("says how a playlist is marked for a player's TAG TRACK, and stops it only while one is", async () => {
+  held.backend.linkStatus.mockResolvedValue(off);
+  const stop = () => [...host.querySelectorAll("button")].find((button) => button.textContent === "Stop adding tagged tracks");
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  expect(host.textContent).toContain("Add Tracks Tagged on Players");
+  expect(host.textContent).toContain("TAG TRACK/REMOVE");
+  expect(host.textContent).toContain("No playlist is marked.");
+  expect(stop()).toBeUndefined();
+
+  held.dj = { playerTagPlaylist: "900000" };
+  await act(async () => { root.render(<LinkPane />); await Promise.resolve(); });
+  expect(host.textContent).not.toContain("No playlist is marked.");
+  act(() => stop()?.click());
+  expect(held.update).toHaveBeenCalledWith("djSystem", { playerTagPlaylist: null });
 });

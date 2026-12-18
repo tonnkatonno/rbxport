@@ -80,7 +80,7 @@ function RenameField({ name, onCommit, onCancel }: {
 
 const Row = memo(function Row({
   node, selected, branch, open, onSelect, onToggle, droppable, deviceDroppable, onDropTracks, onDropDeviceTracks,
-  onDropFiles, onMenu, count,
+  onDropFiles, onMenu, count, tagged,
   renaming, onRename, onRenameEnd, onRenameStart, doubleClickToEdit,
   movable, moveEdge, onMoveStart, onMoveOver, onMoveDrop, onMoveEnd,
   onEjectDevice, ejecting, deviceBusy, tracksToDevice, onDropTracksOnDevice, playlistToDevice, onDropNodeOnDevice,
@@ -106,6 +106,8 @@ const Row = memo(function Row({
   onMoveEnd: (() => void) | undefined;
   /** The playlist's track count, when Preferences asks for it on the tree. */
   count: number | undefined;
+  /** The playlist a player's TAG TRACK also puts its track in (experimental). */
+  tagged: boolean;
   /** Whether a track drag could land here. */
   droppable: boolean;
   /** Whether collection tracks can be exported into this device playlist. */
@@ -347,6 +349,9 @@ const Row = memo(function Row({
       {count !== undefined && !renaming ? (
         <span className={styles.count} aria-label={`${count} tracks`}>({count})</span>
       ) : null}
+      {tagged && !renaming ? (
+        <span className={styles.tagged} title="Tracks tagged on a player go into this playlist">TAG</span>
+      ) : null}
       {node.kind === "device" && onEjectDevice ? (
         <button
           type="button"
@@ -459,6 +464,12 @@ export interface TreeViewProps {
   onSearchingChange?: (searching: boolean) => void;
   /** Add To Shortcut: the rail takes the node as a button of its own. */
   onAddToShortcut?: (node: TreeNode) => void;
+  /**
+   * Experimental: the playlist a player's TAG TRACK also puts its track in,
+   * and the menu row that makes a playlist that one, or stops it being.
+   */
+  tagPlaylistId?: string | null;
+  onTagFromPlayers?: (node: TreeNode) => void;
   /** The rail's shortcut buttons, what opens one, and what deletes one. */
   railShortcuts?: readonly { id: string; name: string; selected: boolean }[];
   onOpenShortcut?: (id: string) => void;
@@ -486,6 +497,7 @@ export const TreeView = memo(function TreeView({
   onExpand, showCounts = false, onOpenSync,
   initialExpansion, onExpansionChange,
   onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
+  tagPlaylistId = null, onTagFromPlayers,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
   onEjectDevice, ejectingDeviceId, deviceBusy = false,
   onDeviceCreate, onDeviceRename, onDeviceDelete, onDeviceImport,
@@ -729,6 +741,7 @@ export const TreeView = memo(function TreeView({
             onDropFiles={onDropFiles}
             onMenu={(node, at) => setMenu({ ...at, node })}
             count={showCounts && (node.kind === "playlist" || node.kind === "devicePlaylist") ? node.childCount : undefined}
+            tagged={node.kind === "playlist" && node.id === tagPlaylistId}
             renaming={!readOnly && node.id === renamingId}
             onRename={readOnly ? undefined : renameNode}
             onRenameEnd={endRename}
@@ -795,6 +808,7 @@ export const TreeView = memo(function TreeView({
             menu.node.kind === "collection" ? "collection" : menu.node.kind === "folder" ? "folder" : menu.node.kind === "smartPlaylist" ? "smartPlaylist" : "playlist",
             exportDevices,
             childrenOf(nodes, menu.node.kind === "collection" ? TREE_ROOT : menu.node.id).length > 0,
+            onTagFromPlayers && !readOnly ? menu.node.id === tagPlaylistId : undefined,
           )}
           label={menu.node.kind === "folder" ? "Folder" : menu.node.kind === "collection" ? "Playlists" : "Playlist"}
           context={{ inPlaylist: true, hasFile: true, readOnly }}
@@ -827,6 +841,9 @@ export const TreeView = memo(function TreeView({
                 break;
               case "addToShortcut":
                 onAddToShortcut?.(menu.node);
+                break;
+              case "tagFromPlayers":
+                onTagFromPlayers?.(menu.node);
                 break;
               case "sortItems":
                 onSortItems?.(menu.node, searched);

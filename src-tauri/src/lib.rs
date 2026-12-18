@@ -36,6 +36,7 @@ mod diagnostics;
 mod explorer;
 mod device_library;
 mod link;
+mod player_tag;
 mod local_api;
 mod rx3_link;
 mod network_labels;
@@ -669,6 +670,7 @@ pub fn run() {
             commands::eject_device,
             commands::format_device,
             commands::export_tracks_to_device,
+            player_tag::set_player_tag_playlist,
             stems::generate_stems,
             stems::cancel_stems,
             stems::remove_stems,

@@ -158,6 +158,26 @@ describe("treeMenu", () => {
     expect(treeMenu("playlist").filter((row) => row === SEPARATOR)).toHaveLength(6);
   });
 
+  it("adds the row that marks the playlist a player's TAG TRACK fills only when asked, and only over a playlist", () => {
+    // rekordbox's own menu is the default: the row is this app's, as Generate
+    // Stems is on a track's menu.
+    const labels = (rows: readonly MenuRow<unknown>[]) => entriesOf(rows).map((e) => e.label);
+    expect(labels(treeMenu("playlist"))).not.toContain("Add Tracks Tagged on Players");
+    expect(labels(treeMenu("playlist", [], true, false)).slice(-2)).toEqual(["Add To Shortcut", "Add Tracks Tagged on Players"]);
+    expect(entriesOf(treeMenu("playlist", [], true, false)).at(-1)?.action).toBe("tagFromPlayers");
+    // Over the marked playlist the same row stops it.
+    expect(labels(treeMenu("playlist", [], true, true)).at(-1)).toBe("Stop Adding Tracks Tagged on Players");
+    expect(entriesOf(treeMenu("playlist", [], true, true)).at(-1)?.action).toBe("tagFromPlayers");
+    // Its own group, after Add To Shortcut.
+    const rows = treeMenu("playlist", [], true, false);
+    expect(rows.at(-2)).toBe(SEPARATOR);
+    // An intelligent playlist takes no track by hand, a folder and the
+    // Playlists heading hold none.
+    for (const kind of ["smartPlaylist", "folder", "collection"] as const) {
+      expect(labels(treeMenu(kind, [], true, false))).not.toContain("Add Tracks Tagged on Players");
+    }
+  });
+
   it("draws no cloud entry at all, rather than a greyed one", () => {
     const labels = entriesOf(treeMenu("playlist")).map((e) => e.label);
     expect(labels).not.toContain("Cloud Library Sync");

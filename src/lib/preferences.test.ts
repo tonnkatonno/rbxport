@@ -55,6 +55,13 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ djSystem: { autoJoinLink: "yes" } }).djSystem.autoJoinLink).toBe(false);
     expect(sanitisePreferences({ djSystem: { autoJoinLink: true } }).djSystem.autoJoinLink).toBe(true);
   });
+  it("marks no playlist for a player's TAG TRACK unless one was chosen, and keeps only an id", () => {
+    expect(DEFAULT_PREFERENCES.djSystem.playerTagPlaylist).toBeNull();
+    expect(sanitisePreferences({ djSystem: {} }).djSystem.playerTagPlaylist).toBeNull();
+    expect(sanitisePreferences({ djSystem: { playerTagPlaylist: "" } }).djSystem.playerTagPlaylist).toBeNull();
+    expect(sanitisePreferences({ djSystem: { playerTagPlaylist: 12 } }).djSystem.playerTagPlaylist).toBeNull();
+    expect(sanitisePreferences({ djSystem: { playerTagPlaylist: "900000" } }).djSystem.playerTagPlaylist).toBe("900000");
+  });
   it("leaves automatic analysis off unless it is explicitly enabled", () => {
     expect(DEFAULT_PREFERENCES.analysis.auto).toBe(false);
     expect(sanitisePreferences({ analysis: {} }).analysis.auto).toBe(false);

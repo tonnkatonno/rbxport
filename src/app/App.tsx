@@ -1716,6 +1716,28 @@ function AppBody() {
     },
     [prefs, viewPrefs.shortcuts],
   );
+
+  // Experimental: the playlist a player's TAG TRACK also puts its track in.
+  // The choice is a preference, so it survives a restart; the backend is told
+  // at start and at every change, since the press reaches it, not this window.
+  const tagPlaylist = stickDefaults.playerTagPlaylist;
+  const tagFromPlayers = useCallback(
+    (node: TreeNode) => {
+      prefs.update("djSystem", { playerTagPlaylist: tagPlaylist === node.id ? null : node.id });
+    },
+    [prefs, tagPlaylist],
+  );
+  useEffect(() => {
+    void (async () => (await getBackend()).setPlayerTagPlaylist(tagPlaylist))();
+  }, [tagPlaylist]);
+  // A playlist deleted since, or a library that is not the one it was chosen
+  // in, leaves a mark that names nothing: it goes, once the tree is the
+  // library's own and not the copy kept from last time.
+  useEffect(() => {
+    if (sessionReady && tagPlaylist !== null && !tree.some((node) => node.id === tagPlaylist)) {
+      prefs.update("djSystem", { playerTagPlaylist: null });
+    }
+  }, [sessionReady, tree, tagPlaylist, prefs]);
   const railShortcuts = useMemo(
     () =>
       viewPrefs.shortcuts.flatMap((id) => {
@@ -3108,6 +3130,7 @@ function AppBody() {
     showCounts: viewPrefs.playlistCounts, onOpenSync: openSyncManager,
     onCreateSmartPlaylist: createSmartPlaylistIn, onEditSmartPlaylist: editSmartPlaylist,
     onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems,
+    tagPlaylistId: tagPlaylist, onTagFromPlayers: tagFromPlayers,
     onEjectDevice: (node: TreeNode) => { void ejectDeviceFromTree(node); },
     ejectingDeviceId, deviceBusy: syncing || exportRunning || ejectingDeviceId !== null, readOnly,
   }), [
@@ -3115,7 +3138,7 @@ function AppBody() {
     createPlaylistIn, createFolderIn, deleteNode, renameNode, moveNode, expandNode,
     viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist,
     addPlaylistArtwork, addToShortcut, sortItems, ejectDeviceFromTree, ejectingDeviceId, syncing,
-    exportRunning,
+    exportRunning, tagPlaylist, tagFromPlayers,
   ]);
   const subList = useMemo(() => ({
     onDragTracks: setDraggedTracks, onDragError: refuse, players: deckCount(layout), onLoadTrack: loadTrack,
@@ -3336,6 +3359,8 @@ function AppBody() {
           onEditSmartPlaylist={editSmartPlaylist}
           onAddArtwork={addPlaylistArtwork}
           onAddToShortcut={addToShortcut}
+          tagPlaylistId={tagPlaylist}
+          onTagFromPlayers={tagFromPlayers}
           onSortItems={sortItems}
           onSearchingChange={setTreeSearching}
           railShortcuts={railShortcuts}

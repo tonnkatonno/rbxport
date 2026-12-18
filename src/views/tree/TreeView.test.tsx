@@ -77,3 +77,43 @@ describe("TreeView device playlist drops", () => {
     expect(dropped).not.toHaveBeenCalled();
   });
 });
+
+describe("TreeView playlist marked for a player's TAG TRACK", () => {
+  const list: TreeNode = { id: "900000", name: "Set", kind: "playlist", depth: 0, childCount: 1 };
+  const other: TreeNode = { id: "900001", name: "Warm up", kind: "playlist", depth: 0, childCount: 1 };
+  const openMenu = (name: string) => {
+    const target = [...host.querySelectorAll("[data-kind='playlist']")].find((element) => element.textContent?.includes(name));
+    act(() => { target?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 8, clientY: 8 })); });
+  };
+  const row = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((item) => item.textContent?.includes(label));
+
+  it("badges only the marked playlist", () => {
+    act(() => root.render(<TreeView nodes={[list, other]} selectedId={list.id} onSelect={() => {}}
+      tagPlaylistId={other.id} onTagFromPlayers={() => {}} />));
+    const badges = [...host.querySelectorAll("[data-kind='playlist']")].map((element) => element.textContent?.includes("TAG"));
+    expect(badges).toEqual([false, true]);
+  });
+
+  it("marks a playlist from its menu, and offers to stop over the marked one", () => {
+    const marked = vi.fn();
+    act(() => root.render(<TreeView nodes={[list, other]} selectedId={list.id} onSelect={() => {}}
+      tagPlaylistId={other.id} onTagFromPlayers={marked} />));
+    openMenu("Set");
+    expect(row("Stop Adding Tracks Tagged on Players")).toBeUndefined();
+    act(() => row("Add Tracks Tagged on Players")?.click());
+    expect(marked).toHaveBeenCalledWith(list);
+
+    openMenu("Warm up");
+    expect(row("Add Tracks Tagged on Players")).toBeUndefined();
+    act(() => row("Stop Adding Tracks Tagged on Players")?.click());
+    expect(marked).toHaveBeenLastCalledWith(other);
+  });
+
+  it("leaves rekordbox's menu alone where nothing takes the choice", () => {
+    act(() => root.render(<TreeView nodes={[list]} selectedId={list.id} onSelect={() => {}} />));
+    openMenu("Set");
+    expect(row("Add To Shortcut")).toBeDefined();
+    expect(row("Add Tracks Tagged on Players")).toBeUndefined();
+  });
+});

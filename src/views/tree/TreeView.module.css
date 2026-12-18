@@ -139,6 +139,18 @@
 .rename:focus { outline: none; }
 /* The track count after a playlist's name, when Preferences asks for it. */
 .count { flex: none; margin-left: 4px; color: var(--c-text-dim); }
+/* The playlist a player's TAG TRACK also puts its track in (experimental). */
+.tagged {
+  flex: none;
+  margin-left: 6px;
+  padding: 0 4px;
+  border: 1px solid var(--c-accent);
+  border-radius: 3px;
+  color: var(--c-accent);
+  font-size: 9px;
+  line-height: 13px;
+  letter-spacing: 0.04em;
+}
 
 /* A section with nothing in it says so, rather than showing a blank panel. */
 .emptyNote {

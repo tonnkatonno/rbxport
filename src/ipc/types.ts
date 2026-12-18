@@ -668,6 +668,13 @@ export interface Backend {
   onStemsAuto(listener: (said: StemsAuto) => void): () => void;
 
   /**
+   * Experimental: the playlist a player's TAG TRACK also puts its track in,
+   * by id; `null` for none. The window sends its preference at start and
+   * whenever it changes, since the choice is kept there.
+   */
+  setPlayerTagPlaylist(playlist: string | null): Promise<void>;
+
+  /**
    * rekordbox's reference browse categories and sort options: what a
    * fresh export writes when the Preferences window has not changed them.
    */

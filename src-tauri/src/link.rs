@@ -221,6 +221,7 @@ impl Source for StateSource {
     }
 
     fn edit(&self, edit: &rbl_link::Edit) -> bool {
+        tracing::debug!(?edit, "a player edits the library");
         let Some(state) = self.0.upgrade() else { return false; };
         if let rbl_link::Edit::SaveCue { track, cue } | rbl_link::Edit::DeleteCue { track, cue } = edit {
             let save = matches!(edit, rbl_link::Edit::SaveCue { .. });
@@ -269,7 +270,16 @@ impl Source for StateSource {
             | rbl_link::Edit::DeleteCue { .. } => unreachable!("handled above"),
         }, |db, _| crate::commands::refresh_after_edit(&state, db, touched));
         match result {
-            Ok(generation) => { (self.1)(event, generation.into()); true }
+            Ok(generation) => {
+                (self.1)(event, generation.into());
+                // The Tag List has answered the player; a playlist marked to
+                // take what players tag follows it, and cannot change the
+                // answer.
+                if let rbl_link::Edit::Tag { track, add } = edit {
+                    crate::player_tag::follow(&state, &*self.1, *track, *add);
+                }
+                true
+            }
             Err(error) => { tracing::warn!(%error, ?edit, "player library edit or refresh failed"); false }
         }
     }
@@ -1009,6 +1019,86 @@ mod grid_offset_tests {
         assert_eq!(persisted.rating, updated.rating);
         assert_eq!(notifications.lock().unwrap().len(), 6);
         assert_eq!(notifications.lock().unwrap().last(), Some(&("library:changed", state.summary().3.into())));
+    }
+
+    #[test]
+    fn a_track_a_player_tags_goes_into_the_marked_playlist_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = rbl_db::fixture::build(dir.path(), rbl_db::fixture::Shape::default()).unwrap();
+        let db = rbl_db::Library::open(location.clone(), rbl_db::OpenMode::ReadOnly).unwrap();
+        let (library, _) = rbl_index::load(&db).unwrap();
+        let state = Arc::new(AppState::with_backups(dir.path().join("backups")));
+        state.set_library(library, false, db.schema().db_version, 0, location);
+        crate::backups::create(&state).unwrap();
+        let library = state.library().unwrap();
+        let notifications = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = notifications.clone();
+        let source = StateSource(
+            Arc::downgrade(&state),
+            Arc::new(move |event, payload: serde_json::Value| {
+                received.lock().unwrap().push((event, payload));
+            }),
+            rbl_prolink::DeviceSettings::default(),
+            rbl_link::KeyOrder::Musical,
+        );
+        let events = || notifications.lock().unwrap().iter().map(|(event, _)| *event).collect::<Vec<_>>();
+        let playlist = rbl_db::fixture::playlist_id(0);
+        let members = || {
+            let playlists = library.playlists();
+            let at = playlists.index_of(playlist.parse().unwrap()).unwrap();
+            playlists.members[at].clone()
+        };
+        let held = members();
+        assert_eq!(held.len(), 5);
+        let track = |index: usize| {
+            let id = rbl_db::fixture::track_id(index);
+            (id.parse::<u32>().unwrap(), library.row_of(&id).unwrap())
+        };
+        // Two tracks the playlist does not hold, and one it does.
+        let ((first, first_row), (second, second_row), (kept, kept_row)) = (track(20), track(21), track(1));
+        assert!(!held.contains(&first_row) && !held.contains(&second_row) && held.contains(&kept_row));
+        let tag = |track: u32, add: bool| rbl_link::Edit::Tag { track, add };
+
+        // No playlist marked: the Tag List alone, as it always was.
+        assert!(source.edit(&tag(first, true)));
+        assert!(library.tag_list().contains(&first_row));
+        assert_eq!(members(), held);
+        assert!(source.edit(&tag(first, false)));
+        assert_eq!(members(), held);
+        assert_eq!(events(), ["tag-list:changed", "tag-list:changed"]);
+        notifications.lock().unwrap().clear();
+
+        // Marked: the press is made in the playlist as well, on its end.
+        assert!(state.player_tag.lock().mark(Some(playlist.clone())));
+        assert!(source.edit(&tag(first, true)));
+        assert!(library.tag_list().contains(&first_row), "the Tag List still answers the player");
+        assert_eq!(members(), [held.clone(), vec![first_row]].concat());
+        assert_eq!(events(), ["tag-list:changed", "library:changed"]);
+        assert!(source.edit(&tag(second, true)));
+        assert_eq!(members(), [held.clone(), vec![first_row, second_row]].concat());
+
+        // The button pressed again takes out what it put in.
+        assert!(source.edit(&tag(first, false)));
+        assert!(!library.tag_list().contains(&first_row));
+        assert_eq!(members(), [held.clone(), vec![second_row]].concat());
+
+        // A track the playlist held already is not lost to a tag and an untag.
+        assert!(source.edit(&tag(kept, true)));
+        assert!(source.edit(&tag(kept, false)));
+        assert_eq!(members(), [held.clone(), vec![second_row]].concat());
+
+        // No longer marked: what was put in stays, and an untag leaves it.
+        assert!(state.player_tag.lock().mark(None));
+        assert!(source.edit(&tag(second, false)));
+        assert_eq!(members(), [held.clone(), vec![second_row]].concat());
+
+        // A mark that names no playlist cannot spoil the Tag List's answer.
+        assert!(state.player_tag.lock().mark(Some("424242".into())));
+        let before = events().len();
+        assert!(source.edit(&tag(first, true)));
+        assert!(library.tag_list().contains(&first_row));
+        assert_eq!(events().len(), before + 1, "only the Tag List changed");
+        assert_eq!(members(), [held, vec![second_row]].concat());
     }
 
     #[test]

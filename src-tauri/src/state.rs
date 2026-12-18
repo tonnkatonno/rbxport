@@ -59,6 +59,9 @@ pub struct AppState {
     drawing: parking_lot::Mutex<HashMap<String, Arc<rbl_analysis::waveform::Waveform>>>,
     /// The tracks the track list colours as played (#540).
     played: PlayedMarks,
+    /// The playlist a player's TAG TRACK also puts its track in
+    /// ([`crate::player_tag`]).
+    pub(crate) player_tag: parking_lot::Mutex<crate::player_tag::PlayerTag>,
 }
 
 /// What rekordbox 7.2.19 colours green in its track list, held for the life
@@ -310,6 +313,7 @@ impl AppState {
             fresh_analysis: parking_lot::Mutex::new(HashMap::new()),
             drawing: parking_lot::Mutex::new(HashMap::new()),
             played: PlayedMarks::default(),
+            player_tag: parking_lot::Mutex::default(),
         }
     }
 

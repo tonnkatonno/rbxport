@@ -352,6 +352,7 @@ async function realBackend(): Promise<Backend> {
     removeStems: (tracks) => invoke<StickStems[]>("remove_stems", { tracks }),
     onStemsProgress: (listener) => subscribe<StemsProgress>("stems:progress", listener),
     onStemsAuto: (listener) => subscribe<StemsAuto>("stems:auto", listener),
+    setPlayerTagPlaylist: (playlist) => invoke<void>("set_player_tag_playlist", { playlist }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
     onExportProgress: (listener) => subscribe<ExportProgress>("export:progress", listener),

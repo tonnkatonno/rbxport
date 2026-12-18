@@ -158,6 +158,22 @@ export function LinkPane() {
           />
           <p className={styles.linkHelp}>{t("Turn on PRO DJ LINK automatically when a player or mixer is detected.")}</p>
         </div>
+        <div className={styles.linkAutoJoin}>
+          <strong>Tag into a playlist (experimental)</strong>
+          <p className={styles.linkHelp}>
+            Right-click a playlist in the tree and choose <b>Add Tracks Tagged on Players</b>. From then on the
+            {" "}<b>TAG TRACK/REMOVE</b> button on a player also puts its track in that playlist, as well as in the
+            Tag List; pressing it again takes out what it put in.
+          </p>
+          {preferences.djSystem.playerTagPlaylist ? (
+            <p className={styles.linkHelp}>
+              A playlist is marked, and carries a <b>TAG</b> badge in the tree.{" "}
+              <Button onClick={() => update("djSystem", { playerTagPlaylist: null })}>Stop adding tagged tracks</Button>
+            </p>
+          ) : (
+            <p className={styles.linkHelp}>No playlist is marked.</p>
+          )}
+        </div>
       </div>
       {link?.on && link.stems?.problem ? (
         <div className={styles.linkWarning} role="alert"><p>{link.stems.problem}</p></div>

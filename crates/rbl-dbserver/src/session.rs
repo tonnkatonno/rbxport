@@ -210,6 +210,16 @@ impl LinkSession {
     }
 
     fn unsupported_command(&self, message: &Message) -> Vec<Message> {
+        // Said in the log as well as to the reporter, which may be off: what a
+        // player asks for that nothing here answers is how a button that does
+        // nothing is found.
+        tracing::debug!(
+            player = self.player,
+            tx = message.transaction,
+            kind = %kind::name(message.kind),
+            arguments = ?message.arguments.iter().map(Argument::describe).collect::<Vec<_>>(),
+            "a database request nothing answers"
+        );
         if let Some(reporter) = &self.unsupported_command_reporter {
             reporter(message.transaction, message.kind, self.player);
         }

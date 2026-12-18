@@ -239,6 +239,12 @@ export interface DjSystemPreferences {
   /** Start PRO DJ LINK when a player or mixer first appears on the network. */
   autoJoinLink: boolean;
   linkKeySort: "alphabetical" | "musical";
+  /**
+   * Experimental: the playlist a player's TAG TRACK button also puts its
+   * track in, by id, or null for none. Chosen from the playlist's menu in the
+   * tree; the id is only good for the library it was chosen in.
+   */
+  playerTagPlaylist: string | null;
 }
 
 export const UPDATE_FREQUENCIES = ["start", "daily", "weekly"] as const;
@@ -421,6 +427,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     linkInterface: null,
     autoJoinLink: false,
     linkKeySort: "musical",
+    playerTagPlaylist: null,
   },
   usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
   advanced: {
@@ -606,6 +613,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       autoJoinLink: bool(dj.autoJoinLink, d.djSystem.autoJoinLink),
       linkKeySort: oneOf(dj.linkKeySort, ["alphabetical", "musical"] as const, d.djSystem.linkKeySort),
       linkInterface: typeof dj.linkInterface === "string" && dj.linkInterface !== "" ? dj.linkInterface : null,
+      playerTagPlaylist: typeof dj.playerTagPlaylist === "string" && dj.playerTagPlaylist !== "" ? dj.playerTagPlaylist : null,
     },
     advanced: {
       relocateFolders: strings(advanced.relocateFolders),
