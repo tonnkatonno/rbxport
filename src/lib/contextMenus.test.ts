@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE,
-  SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type MenuContext, type MenuRow,
+  deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, doubleRows, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE,
+  SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type DoubleMenuPartner, type MenuContext, type MenuRow,
 } from "./contextMenus";
 
 const OPEN: MenuContext = { inPlaylist: true, hasFile: true, readOnly: false };
@@ -38,6 +38,7 @@ describe("TRACK_MENU", () => {
       // Ours, not rekordbox's.
       "Generate Stems",
       "Remove Stems",
+      "Calculate 10 Best Double Possibilities",
       "Analysis Lock",
       "Add To Playlist",
       "Add To Tag List",
@@ -66,6 +67,7 @@ describe("TRACK_MENU", () => {
     const arrows = entriesOf(TRACK_MENU).filter((e) => e.submenu).map((e) => e.label);
     expect(arrows).toEqual([
       "Load",
+      "Calculate 10 Best Double Possibilities",
       "Analysis Lock",
       "Add To Playlist",
       "Track Type",
@@ -104,6 +106,83 @@ describe("trackMenuFor", () => {
     expect(load(0)?.submenu).toBe(true);
     expect(enabled(load(0) ?? { label: "Load", action: null }, OPEN)).toBe(false);
     expect(enabled(load(2) ?? { label: "Load", action: null }, OPEN)).toBe(true);
+  });
+});
+
+describe("Calculate 10 Best Double Possibilities", () => {
+  const partner = (id: string, fit: number | null): DoubleMenuPartner => ({
+    id, title: `Title ${id}`, artist: `Artist ${id}`, fit, tip: `tip ${id}`,
+  });
+  const entry = (rows: readonly MenuRow<string>[]) => entriesOf(rows).find((e) => e.label === "Calculate 10 Best Double Possibilities");
+  const labels = (rows: readonly MenuRow<string>[]) => rows.map((row) => (row === SEPARATOR ? row : row.label));
+
+  it("is live by its own action, whatever is under its arrow yet", () => {
+    // Before the click there is nothing under it but a greyed hint, and the click is what fills it.
+    const row = entry(trackMenuFor(2));
+    expect(row?.action).toBe("doublePartners");
+    expect(row?.submenu).toBe(true);
+    expect(enabled(row ?? { label: "", action: null }, OPEN)).toBe(true);
+    expect(entriesOf(row?.items ?? []).every((child) => child.action === null)).toBe(true);
+  });
+
+  it("asks nothing of the library, so a library rekordbox holds does not grey it", () => {
+    const row = entry(trackMenuFor(2)) ?? { label: "", action: null };
+    expect(enabled(row, { ...OPEN, readOnly: true })).toBe(true);
+    // A file the library does not hold has no id for the searcher to know.
+    expect(enabled(row, { ...OPEN, loose: true })).toBe(false);
+  });
+
+  it("shows a spinner while the searcher works, and says why when it could not", () => {
+    expect(doubleRows({ status: "loading" })).toEqual([{ label: "Calculating\u2026", action: null, busy: true }]);
+    const failed = doubleRows({ status: "failed", message: "Double Possibilities is not running" });
+    expect(labels(failed)).toEqual(["Double Possibilities is not running", SEPARATOR, "Try again"]);
+    expect(entriesOf(failed).at(-1)).toMatchObject({ action: "doublePartners", keepOpen: true });
+  });
+
+  it("lists the partners best first with the ear's percentage, and keeps the menu open for the next step", () => {
+    const rows = doubleRows({ status: "list", partners: [partner("7", 87.4), partner("9", null)] });
+    expect(entriesOf(rows).map((e) => [e.label, e.action, e.detail, e.keepOpen, e.tip])).toEqual([
+      ["Artist 7 \u2013 Title 7", "doublePick:7", "87%", true, "tip 7"],
+      ["Artist 9 \u2013 Title 9", "doublePick:9", "\u2013", true, "tip 9"],
+    ]);
+  });
+
+  it("says so when nothing fits, and what else the answer says under the list", () => {
+    expect(doubleRows({ status: "list", partners: [] })).toEqual([{ label: "No partner found", action: null }]);
+    expect(labels(doubleRows({ status: "list", partners: [], note: "the seed has no key or BPM" }))).toEqual([
+      SEPARATOR, "the seed has no key or BPM",
+    ]);
+    const rows = doubleRows({ status: "list", partners: [partner("7", 80)], note: "2 more not in this library" });
+    expect(labels(rows)).toEqual(["Artist 7 \u2013 Title 7", SEPARATOR, "2 more not in this library"]);
+  });
+
+  it("asks which player once one is picked, and offers the way back", () => {
+    const rows = doubleRows({
+      status: "where",
+      partner: partner("7", 87),
+      targets: [
+        { token: "deck1", label: "Player 1 (this window)" },
+        { token: "link3", label: "CDJ 3 (LINK)", tip: "CDJ-2000NXS2" },
+      ],
+    });
+    expect(labels(rows)).toEqual([
+      "Load \u201cArtist 7 \u2013 Title 7\u201d to:", SEPARATOR, "Player 1 (this window)", "CDJ 3 (LINK)", SEPARATOR, "Back to the list",
+    ]);
+    const live = entriesOf(rows).filter((e) => e.action !== null);
+    expect(live.map((e) => [e.action, e.keepOpen])).toEqual([
+      ["doubleLoad:deck1", undefined], ["doubleLoad:link3", undefined], ["doubleBack", true],
+    ]);
+  });
+
+  it("says so when there is no player to load into", () => {
+    const rows = doubleRows({ status: "where", partner: partner("7", 87), targets: [] });
+    expect(entriesOf(rows).some((e) => e.label.startsWith("No player to load into") && e.action === null)).toBe(true);
+  });
+
+  it("is filled in by trackMenuFor for the state it is given, and by the hint before that", () => {
+    const loading = entry(trackMenuFor(2, [], [], { double: { status: "loading" } }));
+    expect(loading?.items).toEqual(doubleRows({ status: "loading" }));
+    expect(entry(trackMenuFor(2))?.items).toEqual(doubleRows({ status: "idle" }));
   });
 });
 
@@ -399,7 +478,7 @@ describe("the Explorer's track menu, against rekordbox's", () => {
   // on a file outside the collection has not been observed [UNKNOWN].
   const EVERY_VIEW = ["Load", "Get Info from iTunes", "Auto Load Hot Cue", "Track information"];
   // Rows rekordbox does not have at all.
-  const OURS = ["Generate Stems", "Remove Stems"];
+  const OURS = ["Generate Stems", "Remove Stems", "Calculate 10 Best Double Possibilities"];
   const LOOSE_UNOBSERVED = ["Add To Tag List", "Reload Tag", "Export Track", "Reset DJ Play Count", "Show information"];
 
   const rows = trackMenuFor(2, [{ id: "p1", name: "Warm Up" }], [{ id: "/Volumes/USB", name: "USB" }], { explorer: true });

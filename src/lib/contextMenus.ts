@@ -35,6 +35,14 @@ export type TrackAction =
   | "showInFinder"
   | "loadPlayer1"
   | "loadPlayer2"
+  /** Ours: ask the double-drop searcher for the ten best double partners of the track. */
+  | "doublePartners"
+  /** Ours: a partner picked from that list, by its track id; the menu then asks which player. */
+  | `doublePick:${string}`
+  /** Ours: back from the question "which player" to the list of partners. */
+  | "doubleBack"
+  /** Ours: the player the picked partner goes to, as `deck1`, `deck2` or `link3`. */
+  | `doubleLoad:${string}`
   | "autoRelocate"
   | "relocate"
   /** A device track into one of its own library's playlists. */
@@ -98,6 +106,14 @@ export interface MenuEntry<A> {
   importsLoose?: boolean;
   /** In a submenu of choices, the one in force: drawn with a tick. */
   checked?: boolean;
+  /** Drawn with a spinner: the row stands for work that is still going on. */
+  busy?: boolean;
+  /** Small text at the row's right edge: a percentage, a key. */
+  detail?: string;
+  /** Its hover text, for what a label cut short does not show. */
+  tip?: string;
+  /** Choosing it leaves the menu open, because the next step is in the same submenu. */
+  keepOpen?: boolean;
 }
 
 /** A separator between groups. */
@@ -145,6 +161,9 @@ export const TRACK_MENU: readonly MenuRow<TrackAction>[] = [
   { label: "Analyze Track", action: "analyse" },
   { label: "Generate Stems", action: "generateStems", needs: "track" },
   { label: "Remove Stems", action: "removeStems", needs: "track" },
+  // Ours too: asks the double-drop searcher; what is under its arrow is filled in by `trackMenuFor`. It has an action of its
+  // own, run by the click, which starts the calculation while the menu stays open.
+  { label: "Calculate 10 Best Double Possibilities", action: "doublePartners", submenu: true, needs: "track" },
   {
     label: "Analysis Lock",
     action: null,
@@ -602,8 +621,10 @@ export function enabled<A extends string>(
   context: MenuContext,
 ): boolean {
   // An entry that opens a submenu does nothing itself; what makes it live is
-  // having something under it that is.
-  if (entry.items) return entriesOf(entry.items).some((row) => enabled(row, context));
+  // having something under it that is. Ours that has an action of its own
+  // (Calculate 10 Best Double Possibilities) is live by that, since what is
+  // under it is not there until it has been clicked.
+  if (entry.items && entry.action === null) return entriesOf(entry.items).some((row) => enabled(row, context));
   if (entry.action === null) return false;
   if (context.readOnly && (WRITES.has(entry.action) || entry.action.startsWith("addToPlaylist:") || entry.action.startsWith("deviceAddToPlaylist:"))) return false;
   if (context.loose === true && entry.needs !== "loose" && entry.needs !== "file" && entry.importsLoose !== true) {
@@ -645,7 +666,7 @@ export function trackMenuFor(
   // [ASSUME: the capture is over a playlist].
   // In the Explorer, rekordbox draws no Convert Memory Cues to Hot Cues row,
   // over an imported file or a loose one [OBS 7, Winrig 2026-10-08].
-  options: { tagList?: boolean; explorer?: boolean } = {},
+  options: { tagList?: boolean; explorer?: boolean; double?: DoubleMenu } = {},
 ): readonly MenuRow<TrackAction>[] {
   const every: MenuRow<TrackAction>[] = [
     { label: "Load track to player 1", action: "loadPlayer1" },
@@ -668,6 +689,7 @@ export function trackMenuFor(
   return rows.map((row) => {
     if (row === SEPARATOR) return row;
     if (row.label === "Load" && decks.length > 0) return { ...row, items: decks };
+    if (row.action === "doublePartners") return { ...row, items: doubleRows(options.double ?? { status: "idle" }) };
     if (row.label === "Add To Playlist" && lists.length > 0) return { ...row, items: lists };
     if (row.label === "Export Track" && sticks.length > 0) return { ...row, items: sticks };
     if (row.label === "Remove from Playlist" && options.tagList === true) {
@@ -675,6 +697,89 @@ export function trackMenuFor(
     }
     return row;
   });
+}
+
+/** A partner of the double-drop list, as the menu draws it. */
+export interface DoubleMenuPartner {
+  /** The track's id, which is what picking it names. */
+  id: string;
+  title: string;
+  artist: string;
+  /** The ear's percentage, when the searcher has one. */
+  fit: number | null;
+  /** What the hover text says about the pair: key, tempo, scores. */
+  tip: string;
+}
+
+/** A place the picked partner can be loaded: a deck of this window, or a CDJ on the link. */
+export interface DoubleMenuTarget {
+  /** `deck1`, `deck2` or `link3`: what `doubleLoad:` carries. */
+  token: string;
+  label: string;
+  tip?: string;
+}
+
+/** What the Calculate 10 Best Double Possibilities entry shows under its arrow. */
+export type DoubleMenu =
+  /** Not asked for yet: the click does that. */
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "failed"; message: string }
+  /** The partners, best first; `note` says what else there is to know (nothing found, tracks the library lacks). */
+  | { status: "list"; partners: readonly DoubleMenuPartner[]; note?: string }
+  /** One of them is picked: which player does it go to? */
+  | { status: "where"; partner: DoubleMenuPartner; targets: readonly DoubleMenuTarget[] };
+
+/** A partner's name as the list shows it. */
+export function doublePartnerName(partner: Pick<DoubleMenuPartner, "title" | "artist">): string {
+  return partner.artist === "" ? partner.title : `${partner.artist} \u2013 ${partner.title}`;
+}
+
+/**
+ * The submenu under Calculate 10 Best Double Possibilities, for what the
+ * calculation has come to: a hint, a spinner, the reason it failed, the ten
+ * partners with their percentage, or the players to load the picked one into.
+ */
+export function doubleRows(menu: DoubleMenu): readonly MenuRow<TrackAction>[] {
+  switch (menu.status) {
+    case "idle":
+      return [{ label: "Click to calculate (takes a moment)", action: null }];
+    case "loading":
+      return [{ label: "Calculating\u2026", action: null, busy: true }];
+    case "failed":
+      return [
+        { label: menu.message, action: null },
+        SEPARATOR,
+        { label: "Try again", action: "doublePartners", keepOpen: true },
+      ];
+    case "list": {
+      const rows: MenuRow<TrackAction>[] = menu.partners.map((partner) => ({
+        label: doublePartnerName(partner),
+        action: `doublePick:${partner.id}` as const,
+        detail: partner.fit === null ? "\u2013" : `${Math.round(partner.fit)}%`,
+        tip: partner.tip,
+        keepOpen: true,
+      }));
+      if (menu.note) rows.push(SEPARATOR, { label: menu.note, action: null });
+      return rows.length > 0 ? rows : [{ label: "No partner found", action: null }];
+    }
+    case "where":
+      return [
+        { label: `Load \u201c${doublePartnerName(menu.partner)}\u201d to:`, action: null },
+        SEPARATOR,
+        ...(menu.targets.length > 0
+          ? menu.targets.map((target): MenuEntry<TrackAction> => ({
+              label: target.label,
+              action: `doubleLoad:${target.token}` as const,
+              ...(target.tip === undefined ? {} : { tip: target.tip }),
+            }))
+          : [{ label: "No player to load into (open a deck, or turn LINK on)", action: null } satisfies MenuEntry<TrackAction>]),
+        SEPARATOR,
+        { label: "Back to the list", action: "doubleBack", keepOpen: true },
+      ];
+    default:
+      return [];
+  }
 }
 
 /** The removals the Delete key can stand for. */

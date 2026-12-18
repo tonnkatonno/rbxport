@@ -217,6 +217,33 @@ export interface NextResult {
   items: NextItem[];
 }
 
+/** One track the double-drop searcher names for a seed, as this library holds it. */
+export interface DoublePartner {
+  /** The row the table draws, so a deck can load the track without asking for it again. */
+  row: RowDto;
+  /** The ear's percentage for the pair, 0 to 100, when the searcher has one. */
+  fit: number | null;
+  /** The searcher's own score for the pair, 0 to 100. */
+  score: number;
+  /** Steps apart on the key wheel. */
+  keyDistance: number | null;
+  /** How far apart the tempos are, in percent. */
+  bpmDiffPct: number | null;
+}
+
+/** The best double-drop partners of a track (Calculate 10 Best Double Possibilities). */
+export interface DoublePartners {
+  seed: string;
+  /** Best first. */
+  partners: DoublePartner[];
+  /** Why there is nothing to offer, in the searcher's words. */
+  issue: string | null;
+  /** The searcher is still working out which pairs real sets played; the order may improve. */
+  proPending: boolean;
+  /** How many tracks the searcher named that this library does not hold. */
+  missing: number;
+}
+
 export interface TreeNode {
   id: string;
   name: string;
@@ -1086,6 +1113,12 @@ export interface Backend {
    * a tighter tempo, energy and key).
    */
   suggestNext(playlist: string, seed: string | null, mode: NextMode, limit?: number): Promise<NextResult>;
+  /**
+   * The best double-drop partners of a track, from the double-drop searcher
+   * that runs next to this program: the tracks of this library that fit it
+   * best, best first. Fails, saying so, when the searcher is not running.
+   */
+  doublePartners(trackId: string, limit?: number): Promise<DoublePartners>;
   /**
    * Builds a chain of tracks after `seed` (the playlist's last track when
    * null): the i-th fits the one before it as the i-th letter of `pattern`

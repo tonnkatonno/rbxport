@@ -46,6 +46,7 @@ import { usePreferences, useTooltip } from "@/store/usePreferences";
 import { usePlayedTracks } from "@/store/usePlayedTracks";
 import type { KeyDisplay } from "@/ipc/types";
 import { ColumnMenu } from "./ColumnMenu";
+import { useDoublePartners, type DoubleLinkPlayer } from "./useDoublePartners";
 import { createDragAutoscroll } from "@/lib/dragAutoscroll";
 import { setRowDragImage } from "./dragGhost";
 import { keyMap } from "@/lib/keyPresets";
@@ -67,6 +68,8 @@ const LIST_COMMANDS: ReadonlySet<Action> = new Set<Action>([
 type RemoveTracks = (ids: readonly string[]) => Promise<boolean>;
 /** One frozen empty list, so a row without cues does not re-render for a new one. */
 const NO_CUES: RowDto["hotCues"] = [];
+/** One frozen empty list of CDJs, so the double-drop hook's submenu is not rebuilt for a new one. */
+const NO_LINK_PLAYERS: readonly DoubleLinkPlayer[] = [];
 /** macOS, where a Control-click is the context menu's press, not a toggle. */
 const MAC = detectPlatform().mac;
 /**
@@ -938,6 +941,13 @@ export interface TrackTableProps {
   players?: number;
   /** Load a track into a deck, from the menu. */
   onLoadTrack?: (deck: DeckId, row: RowDto) => void;
+  /**
+   * The CDJs on the link, so the question "which player?" after a partner of
+   * Calculate 10 Best Double Possibilities is picked can offer them too.
+   */
+  linkPlayers?: readonly DoubleLinkPlayer[];
+  /** Tells one of them to load a track from the library. */
+  onLoadOnLink?: (playerNumber: number, trackId: string) => void;
   /** The last run's rows, drawn until the backend answers. */
   seed?: Seed | undefined;
   /**
@@ -1048,7 +1058,7 @@ export const TrackTable = memo(function TrackTable({
   onRemoveFromCollection, onAutoRelocate, onRelocate, onConvertMemoryCues, readOnly = false,
   onImportToCollection, onAnalysisLock, onStems, onAddToPlaylist, onAddToTagList, onRemoveFromTagList, onExportTrack, onReloadTag,
   playlists = [], devices = [], deviceMenu,
-  players = 0, onLoadTrack, onSelectedRow, filterOpen = false, onToggleFilter, filterBar,
+  players = 0, onLoadTrack, linkPlayers, onLoadOnLink, onSelectedRow, filterOpen = false, onToggleFilter, filterBar,
   trafficLight, onTrafficLight, trafficKey = null, artworkMode = "partial", onArtworkMode,
 }: TrackTableProps) {
   // Browse › FontSize and Line Space scale the measured tokens; the
@@ -1815,6 +1825,17 @@ export const TrackTable = memo(function TrackTable({
   const [trackMenu, setTrackMenu] = useState<
     { x: number; y: number; row: RowDto } | null
   >(null);
+  /**
+   * Calculate 10 Best Double Possibilities: what the entry's submenu shows,
+   * and the steps from the click to a track loaded into a player. It lives as
+   * long as the menu does.
+   */
+  const double = useDoublePartners({
+    decks: players,
+    links: linkPlayers ?? NO_LINK_PLAYERS,
+    onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),
+    onLoadLink: (player, trackId) => onLoadOnLink?.(player, trackId),
+  });
 
   const openTrackMenu = useCallback(
     (index: number, row: RowDto, at: { x: number; y: number }) => {
@@ -2422,6 +2443,7 @@ export const TrackTable = memo(function TrackTable({
           rows={trackMenu.row.missing === true ? MISSING_TRACK_MENU : trackMenuFor(players, playlists, devices, {
             tagList: spec.source.kind === "tagList",
             explorer: spec.source.kind === "folder",
+            double: double.menu,
           })}
           title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
           label="Track"
@@ -2442,7 +2464,23 @@ export const TrackTable = memo(function TrackTable({
               onExportTrack?.(action.slice("exportTrack:".length), ids);
               return;
             }
+            // The double-drop entry: the right-clicked row is the seed, not
+            // the selection, and the menu stays open between its steps.
+            if (action.startsWith("doublePick:")) {
+              double.pick(action.slice("doublePick:".length));
+              return;
+            }
+            if (action.startsWith("doubleLoad:")) {
+              double.load(action.slice("doubleLoad:".length));
+              return;
+            }
             switch (action) {
+              case "doublePartners":
+                double.start(trackMenu.row.id);
+                break;
+              case "doubleBack":
+                double.back();
+                break;
               case "importToCollection":
                 runCommand("importToCollection", { scope: listScope });
                 break;
@@ -2505,7 +2543,10 @@ export const TrackTable = memo(function TrackTable({
                 break;
             }
           }}
-          onClose={() => setTrackMenu(null)}
+          onClose={() => {
+            setTrackMenu(null);
+            double.reset();
+          }}
         />
       ) : null}
 

@@ -57,8 +57,40 @@
    centred on the row itself. */
 .label {
   flex: 1;
+  /* Cut short with an ellipsis where a row is given less room than its text. */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   line-height: calc(var(--s-menu-row-h) - 1px);
   padding-bottom: 1px;
+}
+
+/* A figure at the right edge of a row: the ear's percentage of a partner in
+   the double-drop list. Ours, not rekordbox's. */
+.detail {
+  margin-left: 18px;
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A row that stands for work still going on, as a small ring turning before
+   its text. Ours, not rekordbox's. */
+.spinner {
+  box-sizing: border-box;
+  flex: none;
+  width: 11px;
+  height: 11px;
+  margin-right: 8px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner { animation-duration: 2.4s; }
 }
 
 /* Drawn rather than typed: a character renders in the body font and sits off
@@ -94,6 +126,8 @@
   overflow: auto;
 }
 .submenu > .item { flex-shrink: 0; }
+/* The double-drop list: an artist and a title can be long. */
+.submenu[data-list] { max-width: min(520px, calc(100vw - 16px)); }
 
 /* The heading over a menu that has one: rekordbox's "File is Missing" over
    a missing track's menu. Measured from rekordbox 7.2.14 at 175% (Winrig

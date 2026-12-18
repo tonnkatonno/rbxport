@@ -53,6 +53,7 @@ mod relocate;
 pub mod stems;
 mod sync_window;
 mod next_window;
+mod double_partners;
 mod grid_ab;
 mod report;
 mod scripting;
@@ -654,6 +655,7 @@ pub fn run() {
             relocate::relocate_by_location,
             preferences::open_preferences,
             sync_window::open_sync_window,
+            double_partners::double_partners,
             next_window::open_next_window,
             next_window::suggest_next,
             next_window::build_next,

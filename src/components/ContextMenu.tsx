@@ -127,11 +127,19 @@ export function ContextMenu<A extends string>({
               aria-expanded={row.items ? open === row.label : undefined}
               onClick={() => {
                 if (row.items) {
+                  // An entry with an action of its own runs it, and its submenu
+                  // stays open to show what it comes to: the work starts with
+                  // the click, and the pointer is already on its way there.
+                  if (row.action !== null) {
+                    onChoose(row.action);
+                    setOpen(row.label);
+                    return;
+                  }
                   setOpen((was) => (was === row.label ? null : row.label));
                   return;
                 }
                 if (row.action !== null) onChoose(row.action);
-                onClose();
+                if (row.keepOpen !== true) onClose();
               }}
             >
               <span className={styles.label}>{row.label}</span>
@@ -140,27 +148,40 @@ export function ContextMenu<A extends string>({
               ) : null}
             </button>
             {row.items && open === row.label ? (
-              <div ref={submenu} className={styles.submenu} role="menu" aria-label={row.label}>
+              <div
+                ref={submenu}
+                className={styles.submenu}
+                // A list with a figure at the end of each row, which is cut
+                // short rather than let it run as wide as the window.
+                data-list={row.items.some((child) => child !== SEPARATOR && child.detail !== undefined) || undefined}
+                role="menu"
+                aria-label={row.label}
+              >
                 {row.items.map((child, at) =>
                   child === SEPARATOR ? (
                     <div key={`sub-${at}`} className={styles.separator} role="separator" />
                   ) : (
                     <button
-                      key={child.label}
+                      // The position as well: a list can name two tracks alike.
+                      key={`${at}:${child.label}`}
                       type="button"
                       role={child.checked === undefined ? "menuitem" : "menuitemradio"}
                       aria-checked={child.checked}
+                      aria-busy={child.busy || undefined}
                       className={styles.item}
                       data-checked={child.checked || undefined}
+                      title={child.tip}
                       disabled={!enabled(child, context)}
                       aria-disabled={enabled(child, context) ? undefined : true}
                       onClick={() => {
                         if (child.action !== null) onChoose(child.action);
-                        onClose();
+                        if (child.keepOpen !== true) onClose();
                       }}
                     >
                       {child.checked ? <span className={styles.tick} aria-hidden /> : null}
+                      {child.busy ? <span className={styles.spinner} aria-hidden /> : null}
                       <span className={styles.label}>{child.label}</span>
+                      {child.detail === undefined ? null : <span className={styles.detail}>{child.detail}</span>}
                     </button>
                   ),
                 )}

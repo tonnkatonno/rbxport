@@ -1376,13 +1376,11 @@ function AppBody() {
     return { a: into(deckLoaders.a), b: into(deckLoaders.b) };
   }, [draggedTracks, deckLoaders]);
 
-  // Dropping a track onto a CDJ row in the LINK strip tells that player to
-  // load it from us over Pro DJ Link.
-  const loadDroppedOnLink = useCallback(
-    (playerNumber: number) => {
-      const id = draggedTracks?.row.id;
-      setDraggedTracks(null);
-      if (!id) return;
+  // Telling a CDJ on the link to load a track from us over Pro DJ Link: what a
+  // drop on its row in the LINK strip does, and what the track menu's
+  // "which player?" after a double-drop partner is picked does.
+  const loadOnLink = useCallback(
+    (playerNumber: number, id: string) => {
       void (async () => {
         const backend = await getBackend();
         try {
@@ -1392,7 +1390,20 @@ function AppBody() {
         }
       })();
     },
-    [draggedTracks, refuse],
+    [refuse],
+  );
+  const loadDroppedOnLink = useCallback(
+    (playerNumber: number) => {
+      const id = draggedTracks?.row.id;
+      setDraggedTracks(null);
+      if (id) loadOnLink(playerNumber, id);
+    },
+    [draggedTracks, loadOnLink],
+  );
+  /** The CDJs on the link, as the track menu offers them. */
+  const linkPlayers = useMemo(
+    () => (link?.players ?? []).filter((player) => player.kind === "player").map((player) => ({ number: player.number, name: player.name })),
+    [link],
   );
 
   /** The same three decks, loaded from the track menu or from a click. */
@@ -3302,6 +3313,7 @@ function AppBody() {
   ]);
   const subList = useMemo(() => ({
     onDragTracks: setDraggedTracks, onDragError: refuse, players: deckCount(layout), onLoadTrack: loadTrack,
+    linkPlayers, onLoadOnLink: loadOnLink,
     onShowInformation: showInformation, onShowInFinder: revealTrack, onRate: rateTrack,
     onComment: commentTrack, onResetPlayCount: resetPlayCount, onConvertMemoryCues: convertMemoryCues,
     onRemoveFromCollection: removeFromCollection, onImportToCollection: importToCollection,
@@ -3316,7 +3328,7 @@ function AppBody() {
     onRemoveTracksFromHistory: removeTracksFromHistory, onReorderPlaylist: reorderPlaylist,
     onDropFilesIntoPlaylist: importDroppedFilesTo, onAnalyseTracks: analyseTracks,
   }), [
-    layout, loadTrack, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, resetPlayCount,
+    layout, loadTrack, linkPlayers, loadOnLink, openInDeckA, showInformation, revealTrack, rateTrack, commentTrack, resetPlayCount,
     convertMemoryCues, removeFromCollection, importToCollection, autoRelocate, relocate, analysisLock, stems, addToPlaylist,
     addToTagList, removeFromTagList, reloadTag, exportTrackTo, menuPlaylists, menuDevices,
     editTrackField, readOnly, explainEditLock, pendingEdits, draggedTracks, addDraggedTo,
@@ -3604,6 +3616,8 @@ function AppBody() {
           onDropFiles={importDroppedFilesIntoOpen}
           players={deckCount(layout)}
           onLoadTrack={loadTrack}
+          linkPlayers={linkPlayers}
+          onLoadOnLink={loadOnLink}
           onRate={rateTrack}
           onComment={commentTrack}
           // The sub-browser's list is left out on purpose: it has a source and

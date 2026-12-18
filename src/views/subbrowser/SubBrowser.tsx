@@ -51,7 +51,7 @@ export type SubTreeProps = Pick<
 /** Likewise for its list: dragging out, loading decks, the writes. */
 export type SubListProps = Pick<
   TrackTableProps,
-  "onDragTracks" | "onDragError" | "players" | "onLoadTrack" | "onShowInformation" | "onShowInFinder"
+  "onDragTracks" | "onDragError" | "players" | "onLoadTrack" | "linkPlayers" | "onLoadOnLink" | "onShowInformation" | "onShowInFinder"
   | "onRate" | "onComment" | "pendingEdits" | "readOnly" | "dragging" | "onDropTracks"
   | "onResetPlayCount" | "onConvertMemoryCues" | "onRemoveFromCollection" | "onImportToCollection"
   | "onAutoRelocate" | "onRelocate"

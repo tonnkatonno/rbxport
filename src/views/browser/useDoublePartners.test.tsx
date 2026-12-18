@@ -1,0 +1,201 @@
+/** @vitest-environment jsdom */
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { DoublePartner, DoublePartners, RowDto } from "@/ipc/types";
+
+const doublePartners = vi.fn<(trackId: string, limit?: number) => Promise<DoublePartners>>();
+vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve({ doublePartners }) }));
+
+import { useDoublePartners, type DoubleDeps, type DoubleState } from "./useDoublePartners";
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean;
+}
+
+let host: HTMLDivElement;
+let root: Root;
+let latest: DoubleState;
+
+const row = (id: string, title: string, artist: string): RowDto => ({
+  id, trackNo: 1, title, artist, album: "", genre: "", label: "", comment: "", bpmX100: 17_400, key: "5A", durationSec: 200,
+  rating: 0, analysed: 1, dateAdded: "", releaseDate: "", hotCues: [], artworkHue: 0, hasArtwork: false,
+});
+const partner = (id: string, fit: number | null): DoublePartner => ({
+  row: row(id, `Title ${id}`, `Artist ${id}`), fit, score: 91.2, keyDistance: 1, bpmDiffPct: 0.57,
+});
+const answer = (over: Partial<DoublePartners> = {}): DoublePartners => ({
+  seed: "10", partners: [partner("20", 87.4), partner("30", null)], issue: null, proPending: false, missing: 0, ...over,
+});
+
+function Probe(props: DoubleDeps) {
+  latest = useDoublePartners(props);
+  return null;
+}
+
+const onLoadDeck = vi.fn();
+const onLoadLink = vi.fn();
+const deps = (over: Partial<DoubleDeps> = {}): DoubleDeps => ({
+  decks: 2, links: [{ number: 1, name: "CDJ-2000NXS2" }, { number: 3, name: "CDJ-2000NXS2" }], onLoadDeck, onLoadLink, ...over,
+});
+function render(props: DoubleDeps) {
+  act(() => root.render(<Probe {...props} />));
+}
+/** Lets a promise the hook is waiting on settle. */
+async function settle() {
+  await act(async () => {
+    await Promise.resolve();
+  });
+}
+
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  doublePartners.mockReset();
+  onLoadDeck.mockReset();
+  onLoadLink.mockReset();
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+describe("Calculate 10 Best Double Possibilities", () => {
+  it("asks the searcher for ten when clicked, spins meanwhile, and then lists them best first", async () => {
+    let done: (value: DoublePartners) => void = () => undefined;
+    doublePartners.mockReturnValue(new Promise((resolve) => { done = resolve; }));
+    render(deps());
+    expect(latest.menu).toEqual({ status: "idle" });
+
+    act(() => latest.start("10"));
+    expect(latest.menu).toEqual({ status: "loading" });
+    await settle();
+    expect(doublePartners).toHaveBeenCalledWith("10", 10);
+
+    await act(async () => {
+      done(answer());
+      await Promise.resolve();
+    });
+    expect(latest.menu.status).toBe("list");
+    if (latest.menu.status !== "list") return;
+    expect(latest.menu.partners.map((p) => [p.id, p.fit])).toEqual([["20", 87.4], ["30", null]]);
+    expect(latest.menu.partners[0]?.tip).toContain("ear 87%");
+    expect(latest.menu.partners[0]?.tip).toContain("key distance 1");
+  });
+
+  it("asks once: a click while it works, or over the finished list, asks nothing more", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps());
+    act(() => latest.start("10"));
+    act(() => latest.start("10"));
+    await settle();
+    act(() => latest.start("10"));
+    expect(doublePartners).toHaveBeenCalledTimes(1);
+    expect(latest.menu.status).toBe("list");
+  });
+
+  it("asks which player once a partner is picked: the decks drawn and the CDJs on the link", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    act(() => latest.pick("30"));
+    expect(latest.menu.status).toBe("where");
+    if (latest.menu.status !== "where") return;
+    expect(latest.menu.partner.id).toBe("30");
+    expect(latest.menu.targets.map((t) => t.token)).toEqual(["deck1", "deck2", "link1", "link3"]);
+  });
+
+  it("offers only the decks the layout draws, and nothing when there are none and no CDJ", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps({ decks: 1, links: [] }));
+    act(() => latest.start("10"));
+    await settle();
+    act(() => latest.pick("20"));
+    expect(latest.menu.status === "where" && latest.menu.targets.map((t) => t.token)).toEqual(["deck1"]);
+
+    render(deps({ decks: 0, links: [] }));
+    expect(latest.menu.status === "where" && latest.menu.targets).toEqual([]);
+  });
+
+  it("loads the picked track into the deck or the CDJ that was chosen", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    // Nothing is picked yet: nothing is loaded.
+    act(() => latest.load("deck1"));
+    expect(onLoadDeck).not.toHaveBeenCalled();
+
+    act(() => latest.pick("30"));
+    act(() => latest.load("deck2"));
+    expect(onLoadDeck).toHaveBeenCalledWith("b", expect.objectContaining({ id: "30", title: "Title 30" }));
+    act(() => latest.load("deck1"));
+    expect(onLoadDeck).toHaveBeenLastCalledWith("a", expect.objectContaining({ id: "30" }));
+    act(() => latest.load("link3"));
+    expect(onLoadLink).toHaveBeenCalledWith(3, "30");
+    act(() => latest.load("link"));
+    act(() => latest.load("nonsense"));
+    expect(onLoadLink).toHaveBeenCalledTimes(1);
+    expect(onLoadDeck).toHaveBeenCalledTimes(2);
+  });
+
+  it("goes back from the question to the list, and a click on the entry does the same", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    act(() => latest.pick("20"));
+    act(() => latest.back());
+    expect(latest.menu.status).toBe("list");
+    act(() => latest.pick("20"));
+    act(() => latest.start("10"));
+    expect(latest.menu.status).toBe("list");
+    expect(doublePartners).toHaveBeenCalledTimes(1);
+  });
+
+  it("says why it failed, and a second click tries again", async () => {
+    doublePartners.mockRejectedValueOnce({ kind: "notFound", message: "Double Possibilities is not running: nothing answers at 127.0.0.1:8123." });
+    doublePartners.mockResolvedValueOnce(answer());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu).toMatchObject({ status: "failed", message: expect.stringContaining("not running") });
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status).toBe("list");
+    expect(doublePartners).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops an answer that comes after the menu was closed", async () => {
+    let done: (value: DoublePartners) => void = () => undefined;
+    doublePartners.mockReturnValue(new Promise((resolve) => { done = resolve; }));
+    render(deps());
+    act(() => latest.start("10"));
+    act(() => latest.reset());
+    expect(latest.menu).toEqual({ status: "idle" });
+    await act(async () => {
+      done(answer());
+      await Promise.resolve();
+    });
+    expect(latest.menu).toEqual({ status: "idle" });
+  });
+
+  it("puts what else the answer says under the list: why there is nothing, what the library lacks", async () => {
+    doublePartners.mockResolvedValueOnce(answer({ partners: [], issue: "the seed has no key or BPM" }));
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu).toEqual({ status: "list", partners: [], note: "the seed has no key or BPM" });
+
+    act(() => latest.reset());
+    doublePartners.mockResolvedValueOnce(answer({ missing: 2, proPending: true }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.note).toBe("2 more not in this library · the order may still improve");
+  });
+});

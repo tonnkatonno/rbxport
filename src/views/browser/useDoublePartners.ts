@@ -1,0 +1,196 @@
+/**
+ * What stands behind "Calculate 10 Best Double Possibilities" in the track menu.
+ *
+ * Fork only. The entry asks the double-drop searcher, which runs next to this
+ * program, for the tracks that fit the one right-clicked as a double drop; the
+ * menu shows a spinner while it works and then the ten best with their ear's
+ * percentage. Picking one asks which player it goes to: a deck of this window,
+ * or a CDJ on the link. The phases are kept here and handed to the menu as
+ * data (`DoubleMenu`), so the menu itself stays a list of rows.
+ */
+import { useCallback, useMemo, useRef, useState } from "react";
+
+import { getBackend } from "@/ipc/client";
+import type { DeckId, DoublePartner, DoublePartners, RowDto } from "@/ipc/types";
+import { doublePartnerName, type DoubleMenu, type DoubleMenuPartner, type DoubleMenuTarget } from "@/lib/contextMenus";
+import { errorMessage } from "@/lib/errorMessage";
+import { formatBpm } from "@/lib/format";
+import { useEventCallback } from "@/store/useEventCallback";
+
+/** How many partners the entry asks for. */
+const COUNT = 10;
+/** The most decks a layout draws. */
+const MAX_DECKS = 2;
+
+type Phase =
+  | { at: "idle" }
+  | { at: "loading" }
+  | { at: "failed"; message: string }
+  | { at: "list"; result: DoublePartners }
+  | { at: "where"; result: DoublePartners; id: string };
+
+/** A CDJ on the link a track can be sent to. */
+export interface DoubleLinkPlayer {
+  number: number;
+  name: string;
+}
+
+export interface DoubleDeps {
+  /** How many decks the layout draws; the menu offers those and no others. */
+  decks: number;
+  /** The CDJs on the link. */
+  links: readonly DoubleLinkPlayer[];
+  onLoadDeck: (deck: DeckId, row: RowDto) => void;
+  onLoadLink: (playerNumber: number, trackId: string) => void;
+}
+
+export interface DoubleState {
+  /** What the entry's submenu shows now. */
+  menu: DoubleMenu;
+  /** The click on the entry: asks the searcher for `seed`'s partners, once. */
+  start: (seed: string) => void;
+  /** A partner picked from the list: the menu now asks which player. */
+  pick: (trackId: string) => void;
+  /** From the question back to the list. */
+  back: () => void;
+  /** A player chosen (`deck1`, `deck2`, `link3`): the picked partner goes there. */
+  load: (token: string) => void;
+  /** The menu closed: the next one starts from nothing, and an answer still on its way is dropped. */
+  reset: () => void;
+}
+
+export function useDoublePartners({ decks, links, onLoadDeck, onLoadLink }: DoubleDeps): DoubleState {
+  const phaseRef = useRef<Phase>({ at: "idle" });
+  const [phase, setPhase] = useState<Phase>(phaseRef.current);
+  /** Which ask an answer belongs to: one that comes after the menu closed is dropped. */
+  const ticket = useRef(0);
+  const put = useCallback((next: Phase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
+
+  const start = useCallback(
+    (seed: string) => {
+      const here = phaseRef.current;
+      // Asking twice would only make the searcher work twice: a click while it
+      // works waits, and over a finished list or a question it is the way back.
+      if (here.at === "loading" || here.at === "list") return;
+      if (here.at === "where") {
+        put({ at: "list", result: here.result });
+        return;
+      }
+      const mine = ++ticket.current;
+      put({ at: "loading" });
+      void (async () => {
+        try {
+          const backend = await getBackend();
+          const result = await backend.doublePartners(seed, COUNT);
+          if (ticket.current === mine) put({ at: "list", result });
+        } catch (error) {
+          if (ticket.current === mine) put({ at: "failed", message: errorMessage(error) });
+        }
+      })();
+    },
+    [put],
+  );
+
+  const pick = useCallback(
+    (trackId: string) => {
+      const here = phaseRef.current;
+      if (here.at === "list" && here.result.partners.some((p) => p.row.id === trackId)) {
+        put({ at: "where", result: here.result, id: trackId });
+      }
+    },
+    [put],
+  );
+
+  const back = useCallback(() => {
+    const here = phaseRef.current;
+    if (here.at === "where") put({ at: "list", result: here.result });
+  }, [put]);
+
+  const load = useEventCallback((token: string) => {
+    const here = phaseRef.current;
+    if (here.at !== "where") return;
+    const partner = here.result.partners.find((p) => p.row.id === here.id);
+    if (!partner) return;
+    if (token === "deck1" || token === "deck2") {
+      onLoadDeck(token === "deck2" ? "b" : "a", partner.row);
+    } else if (token.startsWith("link")) {
+      const player = Number(token.slice("link".length));
+      if (Number.isInteger(player) && player > 0) onLoadLink(player, partner.row.id);
+    }
+  });
+
+  const reset = useCallback(() => {
+    ticket.current += 1;
+    put({ at: "idle" });
+  }, [put]);
+
+  const menu = useMemo<DoubleMenu>(() => menuOf(phase, decks, links), [phase, decks, links]);
+  return { menu, start, pick, back, load, reset };
+}
+
+/** The submenu's data for a phase. */
+function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[]): DoubleMenu {
+  switch (phase.at) {
+    case "idle":
+      return { status: "idle" };
+    case "loading":
+      return { status: "loading" };
+    case "failed":
+      return { status: "failed", message: phase.message };
+    case "list": {
+      const note = noteOf(phase.result);
+      return { status: "list", partners: phase.result.partners.map(partnerOf), ...(note ? { note } : {}) };
+    }
+    case "where": {
+      const partner = phase.result.partners.find((p) => p.row.id === phase.id);
+      if (!partner) return { status: "list", partners: phase.result.partners.map(partnerOf) };
+      return { status: "where", partner: partnerOf(partner), targets: targetsOf(decks, links) };
+    }
+    default:
+      return { status: "idle" };
+  }
+}
+
+/** What else the answer says: why there is nothing, or what the list leaves out. */
+function noteOf(result: DoublePartners): string | undefined {
+  if (result.issue) return result.issue;
+  const notes: string[] = [];
+  if (result.missing > 0) notes.push(`${result.missing} more not in this library`);
+  if (result.proPending && result.partners.length > 0) notes.push("the order may still improve");
+  return notes.length > 0 ? notes.join(" · ") : undefined;
+}
+
+function partnerOf(partner: DoublePartner): DoubleMenuPartner {
+  const { row } = partner;
+  const facts = [
+    row.key,
+    formatBpm(row.bpmX100) && `${formatBpm(row.bpmX100)} BPM`,
+    partner.fit === null ? "" : `ear ${Math.round(partner.fit)}%`,
+    `score ${Math.round(partner.score)}`,
+    partner.keyDistance === null ? "" : `key distance ${partner.keyDistance}`,
+    partner.bpmDiffPct === null ? "" : `tempo ${partner.bpmDiffPct}% apart`,
+  ].filter((fact) => fact !== "");
+  return {
+    id: row.id,
+    title: row.title,
+    artist: row.artist,
+    fit: partner.fit,
+    tip: `${doublePartnerName(row)}\n${facts.join(" · ")}`,
+  };
+}
+
+function targetsOf(decks: number, links: readonly DoubleLinkPlayer[]): DoubleMenuTarget[] {
+  const here = Array.from({ length: Math.max(0, Math.min(decks, MAX_DECKS)) }, (_, index): DoubleMenuTarget => ({
+    token: `deck${index + 1}`,
+    label: `Player ${index + 1} (this window)`,
+  }));
+  const linked = links.map((player): DoubleMenuTarget => ({
+    token: `link${player.number}`,
+    label: `CDJ ${player.number} (LINK)`,
+    tip: player.name,
+  }));
+  return [...here, ...linked];
+}

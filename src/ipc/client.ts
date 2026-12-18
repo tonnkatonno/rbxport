@@ -14,7 +14,8 @@ import type {
   ExportProgress, ExportReport, ExplorerChildren, ExplorerRoot, FilterValues, FolderPlaylistReport, Phrase, ImportReport,
   DatabaseDrive, EditHistoryState, ItunesLibrary, LibraryProblem, LibrarySummary, LinkPeerSeen, Meters,
   LinkStatus, MissingExportFile, MissingTrack, MissingTracks, PreviewState, UnanalysedTracks, ReferenceStickSettings, RelocateReport, RowDto, ScriptRequest, Tick,
-  TreeNode, ViewHandle, NextBuild, NextResult, GridAbApplied, GridAbRow, GridAbStatus,
+  TreeNode, ViewHandle, NextBuild, NextResult,
+  DoublePartners, GridAbApplied, GridAbRow, GridAbStatus,
   SelectionDetails, TaggedTracks, TrackDetails, TrackLookups, RelatedPlaylist, StemsAuto, StemsProgress, StemsRun, StickStems,
 } from "./types";
 import { tauriInvoke } from "./invoke";
@@ -588,6 +589,7 @@ async function realBackend(): Promise<Backend> {
       return true;
     },
     suggestNext: (playlist, seed, mode, limit) => invoke<NextResult>("suggest_next", { playlist, seed, mode, limit: limit ?? null }),
+    doublePartners: (trackId, limit) => invoke<DoublePartners>("double_partners", { trackId, limit: limit ?? null }),
     buildNext: (playlist, seed, pattern, length, variety) => invoke<NextBuild>("build_next", { playlist, seed, pattern, length, variety }),
     gridAbStatus: () => invoke<GridAbStatus>("grid_ab_status"),
     gridAbList: (playlist, all) => invoke<GridAbRow[]>("grid_ab_list", { playlist, all }),

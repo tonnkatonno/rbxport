@@ -2473,6 +2473,23 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     openSyncWindow: () => wait(false),
     openNextWindow: () => wait(false),
     suggestNext: (playlist) => wait({ playlistId: playlist, playlistName: "Preview", tracks: [], seed: null, items: [] }),
+    // A browser has no searcher next to it: ten of the preview's own tracks, after a pause long enough to see the spinner.
+    doublePartners: (trackId, limit) =>
+      new Promise((resolve) =>
+        setTimeout(() => {
+          const partners = all
+            .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
+            .slice(0, limit ?? 10)
+            .map((row, index) => ({
+              row,
+              fit: Math.max(40, 92 - index * 4),
+              score: Math.max(50, 96 - index * 3),
+              keyDistance: index % 3 === 0 ? 0 : 1,
+              bpmDiffPct: Math.round((index * 0.37 + 0.2) * 100) / 100,
+            }));
+          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0 });
+        }, 900),
+      ),
     buildNext: () => Promise.reject(new Error("Building a playlist requires the desktop app.")),
     gridAbStatus: () => wait({ enabled: false, tracks: 0 }),
     gridAbList: () => wait([]),

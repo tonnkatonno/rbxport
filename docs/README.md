@@ -28,6 +28,7 @@ Commands in these guides run from the repository root unless stated otherwise.
 - [My Tag on a folder, the tag filter and newest tracks](user/newest-tracks-and-my-tags.md): tag every track of a folder, filter by tags with AND / OR / NOT, and a newest-first intelligent playlist.
 - [The extras folder](user/extras-folder.md): the folder at the top of the tree where the lists made for you are kept.
 - [A folder as one list on a player](user/link-folder-as-list.md): the first row of a folder's menu on a linked player lists everything below the folder.
+- [Calculate 10 Best Double Possibilities](user/double-possibilities.md): right-click a track for the ten tracks that fit it as a double drop, then pick the player to load one into.
 - [AppleScript](user/applescript.md): macOS automation, objects, commands, and examples.
 - [Nix](user/nix.md): installing, running, developing, and removing the flake.
 - [FAQ](user/faq.md): what RBXport is for, and why DJ controllers are not registered or mapped.
