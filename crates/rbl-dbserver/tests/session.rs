@@ -558,6 +558,42 @@ fn release_year_file_name_matching_and_label_paths_render() {
 }
 
 #[test]
+fn a_deck_that_reconnects_finds_the_list_it_was_browsing() {
+    // A deck closes its session to ask another device something (the stem player, for the track it has loaded) and opens a
+    // new one, then asks for the next rows of the list it was showing without a new menu request. A session that held
+    // nothing answered with no rows, which the deck draws as a list of blank rows.
+    let handler = CatalogHandler::new(Arc::new(Small(false)));
+    let render = |count: u32| numbers(rbl_dbserver::kind::RENDER, 0x201, &[CTX, 0, count, 0, count, 0xc, 1, 0]);
+    let items = |rows: &[Message]| rows.iter().filter(|m| m.kind == kind::MENU_ITEM).count();
+
+    let mut first = handler.open();
+    first.handle(&setup_request(2));
+    let (count, shown) = browse(&mut first, kind::GENRE_MENU, &[CTX, 0]);
+    assert_eq!((count, shown.len()), (1, 1));
+    drop(first);
+
+    let mut second = handler.open();
+    second.handle(&setup_request(2));
+    let again = second.handle(&render(count));
+    assert_eq!(items(&again), 1, "the deck's list is still there: {again:?}");
+    assert_eq!(again[1].arguments, shown[0].arguments);
+
+    // Another deck was browsing something else: it does not get this one's list.
+    let mut other = handler.open();
+    other.handle(&setup_request(3));
+    assert_eq!(items(&other.handle(&render(count))), 0);
+
+    // A session that ends before its setup carries nothing and takes nothing.
+    drop(handler.open());
+    let mut third = handler.open();
+    third.handle(&setup_request(2));
+    drop(second);
+    let mut fourth = handler.open();
+    fourth.handle(&setup_request(2));
+    assert_eq!(items(&fourth.handle(&render(count))), 1, "what the second session held went on to the next one");
+}
+
+#[test]
 fn genre_browsing_drills_through_artist_album_and_tracks() {
     let mut s = session();
 

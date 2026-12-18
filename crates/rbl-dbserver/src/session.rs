@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::catalog::{
     Analysis, ArtistRole, ArtworkSize, Catalog, Edit, HotCueBankCue, HotCueColour, MyTag,
@@ -60,6 +60,8 @@ pub struct CatalogHandler {
     /// Serving as the stem player: see [`CatalogHandler::for_stem_player`].
     stem: bool,
     unsupported_command_reporter: Option<UnsupportedCommandReporter>,
+    /// What each player was browsing when its last session ended, for the session that follows.
+    carried: Carried,
 }
 
 impl CatalogHandler {
@@ -69,6 +71,7 @@ impl CatalogHandler {
             device: Arc::new(AtomicU8::new(DEVICE)),
             stem: false,
             unsupported_command_reporter: None,
+            carried: Carried::default(),
         }
     }
 
@@ -92,6 +95,7 @@ impl CatalogHandler {
     fn session(&self, device: u8) -> LinkSession {
         let session = LinkSession::new(Arc::clone(&self.catalog))
             .as_device(device)
+            .with_carried(Arc::clone(&self.carried))
             .with_unsupported_command_reporter(self.unsupported_command_reporter.clone());
         if self.stem { session.as_stem_player() } else { session }
     }
@@ -123,6 +127,19 @@ impl Handler for CatalogHandler {
 
 /// The length of rekordbox's user-info blob.
 const USER_INFO_LEN: usize = 160;
+
+/// What a player was browsing: the menus it had open and its track filter.
+#[derive(Default)]
+struct Browsing {
+    menus: HashMap<u8, Menu>,
+    filter: crate::filter::TrackFilter,
+}
+
+/// The browsing of each player, by device number, whose last session has ended. A deck closes its session whenever it has to
+/// ask another device something (the stem player, for the track it has loaded) and opens a new one afterwards, carrying on with
+/// the list it was showing: the next window of rows is asked for without a new menu request. The session that follows starts
+/// from where the last one of that player ended, as one connection would have.
+type Carried = Arc<Mutex<HashMap<u8, Browsing>>>;
 
 /// The rows of the menu a player last asked for, ready to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +190,8 @@ pub struct LinkSession {
     /// Answering as the stem player: a track's path is its [`stem_alias`].
     stem: bool,
     unsupported_command_reporter: Option<UnsupportedCommandReporter>,
+    /// Where this player's browsing goes when the session ends, and comes from when the next one begins.
+    carried: Option<Carried>,
 }
 
 impl LinkSession {
@@ -186,7 +205,25 @@ impl LinkSession {
             device: DEVICE,
             stem: false,
             unsupported_command_reporter: None,
+            carried: None,
         }
+    }
+
+    fn with_carried(mut self, carried: Carried) -> Self {
+        self.carried = Some(carried);
+        self
+    }
+
+    /// Takes over what this player was browsing when its last session ended, once the setup message has said who it is.
+    fn pick_up_browsing(&mut self) {
+        let Some(carried) = &self.carried else { return };
+        let saved = carried.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.player);
+        let Some(saved) = saved else { return };
+        tracing::debug!(player = self.player, menus = saved.menus.len(), "a deck carries on from the list it was browsing");
+        for (location, menu) in saved.menus {
+            self.menus.entry(location).or_insert(menu);
+        }
+        self.filter = saved.filter;
     }
 
     /// The session answering as `device` rather than 17.
@@ -332,6 +369,15 @@ impl LinkSession {
 
     fn render(&self, message: &Message) -> Vec<Message> {
         let location = Self::menu_location(message);
+        if !self.menus.contains_key(&location) {
+            // Answered with no rows, which a deck draws as a list of blank rows: said here so it can be found in the log.
+            tracing::debug!(
+                player = self.player,
+                location,
+                offset = Self::number(message, 1),
+                "a deck asks for the rows of a menu this session holds nothing for; it is answered with none"
+            );
+        }
         let total = self.menus.get(&location).map_or(0, Menu::len);
         let Some((offset, limit)) =
             render_window(total, Self::number(message, 1), Self::number(message, 2))
@@ -1487,6 +1533,17 @@ fn prepend_all_if_multiple(rows: &mut Vec<Row>) {
     }
 }
 
+impl Drop for LinkSession {
+    fn drop(&mut self) {
+        let Some(carried) = &self.carried else { return };
+        if self.player == 0 || self.menus.is_empty() {
+            return;
+        }
+        let browsing = Browsing { menus: std::mem::take(&mut self.menus), filter: std::mem::take(&mut self.filter) };
+        carried.lock().unwrap_or_else(PoisonError::into_inner).insert(self.player, browsing);
+    }
+}
+
 impl Session for LinkSession {
     #[allow(
         clippy::too_many_lines,
@@ -1504,11 +1561,23 @@ impl Session for LinkSession {
                 arguments = ?message.arguments.iter().map(Argument::describe).collect::<Vec<_>>(),
                 "stem player database request"
             );
+        } else {
+            // The library's own requests too, so a list a deck draws blank can
+            // be followed in the log: which session asked, for which menu, and
+            // whether the rows it asked for were there.
+            tracing::debug!(
+                player = self.player,
+                tx,
+                kind = %kind::name(message.kind),
+                arguments = ?message.arguments.iter().map(Argument::describe).collect::<Vec<_>>(),
+                "library database request"
+            );
         }
         match message.kind {
             kind::SETUP => {
                 self.player = u8::try_from(Self::number(message, 0)).unwrap_or(0);
                 self.extended = message.arguments.len() > 1;
+                self.pick_up_browsing();
                 if self.extended {
                     vec![setup_reply(tx, self.device)]
                 } else {
