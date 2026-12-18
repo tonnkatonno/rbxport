@@ -185,6 +185,24 @@ describe("Calculate 10 Best Double Possibilities", () => {
     expect(latest.menu).toEqual({ status: "idle" });
   });
 
+  it("says there is no percentage when the searcher has none for any of them, and gives their key and tempo", async () => {
+    doublePartners.mockResolvedValueOnce(answer({ partners: [partner("20", null), partner("30", null)] }));
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status).toBe("list");
+    if (latest.menu.status !== "list") return;
+    expect(latest.menu.note).toBe("No ear percentage yet: ordered by key, tempo and energy");
+    expect(latest.menu.partners.map((p) => p.facts)).toEqual(["5A \u00b7 174", "5A \u00b7 174"]);
+
+    // With a percentage for one of them, nothing needs saying.
+    act(() => latest.reset());
+    doublePartners.mockResolvedValueOnce(answer());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.note).toBeUndefined();
+  });
+
   it("puts what else the answer says under the list: why there is nothing, what the library lacks", async () => {
     doublePartners.mockResolvedValueOnce(answer({ partners: [], issue: "the seed has no key or BPM" }));
     render(deps());

@@ -158,9 +158,18 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[])
 function noteOf(result: DoublePartners): string | undefined {
   if (result.issue) return result.issue;
   const notes: string[] = [];
+  // Only a few hundred tracks have been measured, so most lists come without a percentage.
+  if (result.partners.length > 0 && result.partners.every((partner) => partner.fit === null)) {
+    notes.push("No ear percentage yet: ordered by key, tempo and energy");
+  }
   if (result.missing > 0) notes.push(`${result.missing} more not in this library`);
   if (result.proPending && result.partners.length > 0) notes.push("the order may still improve");
   return notes.length > 0 ? notes.join(" · ") : undefined;
+}
+
+/** `174` or `172.5`: the tempo without the zeros the table keeps. */
+function compactBpm(bpmX100: number): string {
+  return Number.isFinite(bpmX100) && bpmX100 > 0 ? String(Math.round(bpmX100) / 100) : "";
 }
 
 function partnerOf(partner: DoublePartner): DoubleMenuPartner {
@@ -178,6 +187,7 @@ function partnerOf(partner: DoublePartner): DoubleMenuPartner {
     title: row.title,
     artist: row.artist,
     fit: partner.fit,
+    facts: [row.key, compactBpm(row.bpmX100)].filter((fact) => fact !== "").join(" · "),
     tip: `${doublePartnerName(row)}\n${facts.join(" · ")}`,
   };
 }

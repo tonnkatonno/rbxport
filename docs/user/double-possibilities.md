@@ -12,10 +12,14 @@ it best as a double drop. Pick one and say which player it goes to.
    Possibilities**, below Remove Stems. Click it.
 2. A small menu opens beside the entry with a spinner while the searcher
    works. It is usually a second or two.
-3. The ten best come up, best first, each with the ear's percentage for the
-   pair at its right edge. A dash means the searcher has no percentage for
-   that pair yet. Pointing at a row shows its key, tempo, the searcher's own
-   score and how far apart the two tracks are in key and tempo.
+3. The ten best come up, best first. A row's right edge shows the ear's
+   percentage for the pair when the searcher has one. Few tracks have been
+   measured so far, so for most tracks there is no percentage at all: the rows
+   then show their key and tempo (`5A · 174`) and the last row says the order
+   rests on key, tempo and energy. A dash means that one pair has no
+   percentage while others in the list do. Pointing at a row shows its key,
+   tempo, the searcher's own score and how far apart the two tracks are in key
+   and tempo.
 4. Click a track. The menu asks **which player** to load it into:
    - **Player 1** and **Player 2 (this window)**: the decks of this window,
      as many as the layout draws;
@@ -30,9 +34,11 @@ again.
 
 ## What to know
 
-- The searcher has to be running. If it is not, the menu says so and **Try
-  again** asks once more. It listens on `127.0.0.1:8123`; to use another
-  address, start the app with `RBXPORT_DOUBLE_SEARCHER=host:port` set.
+- The searcher has to be running, in a version that has the partner search
+  (`POST /suggest/partners`). If it is not running, the menu says so and **Try
+  again** asks once more; an older searcher is told apart in words. It
+  listens on `127.0.0.1:8123`; to use another address, start the app with
+  `RBXPORT_DOUBLE_SEARCHER=host:port` set.
 - The ten are tracks of this library. A track the searcher names that the
   library does not hold is left out, and the list says how many.
 - Over a file the library does not hold (an Explorer file that was not

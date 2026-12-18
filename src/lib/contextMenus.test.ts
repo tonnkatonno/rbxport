@@ -110,8 +110,8 @@ describe("trackMenuFor", () => {
 });
 
 describe("Calculate 10 Best Double Possibilities", () => {
-  const partner = (id: string, fit: number | null): DoubleMenuPartner => ({
-    id, title: `Title ${id}`, artist: `Artist ${id}`, fit, tip: `tip ${id}`,
+  const partner = (id: string, fit: number | null, facts = "5A \u00b7 174"): DoubleMenuPartner => ({
+    id, title: `Title ${id}`, artist: `Artist ${id}`, fit, facts, tip: `tip ${id}`,
   });
   const entry = (rows: readonly MenuRow<string>[]) => entriesOf(rows).find((e) => e.label === "Calculate 10 Best Double Possibilities");
   const labels = (rows: readonly MenuRow<string>[]) => rows.map((row) => (row === SEPARATOR ? row : row.label));
@@ -147,6 +147,15 @@ describe("Calculate 10 Best Double Possibilities", () => {
     ]);
   });
 
+  it("shows key and tempo where none of the ten has a percentage, and a dash only where one lacks it", () => {
+    // Most tracks have not been measured, and ten dashes would say nothing.
+    const none = doubleRows({ status: "list", partners: [partner("7", null), partner("9", null, "")] });
+    expect(entriesOf(none).map((e) => e.detail)).toEqual(["5A \u00b7 174", "\u2013"]);
+    // With one percentage in the list, the others are plainly without.
+    const some = doubleRows({ status: "list", partners: [partner("7", 80), partner("9", null)] });
+    expect(entriesOf(some).map((e) => e.detail)).toEqual(["80%", "\u2013"]);
+  });
+
   it("says so when nothing fits, and what else the answer says under the list", () => {
     expect(doubleRows({ status: "list", partners: [] })).toEqual([{ label: "No partner found", action: null }]);
     expect(labels(doubleRows({ status: "list", partners: [], note: "the seed has no key or BPM" }))).toEqual([
@@ -154,6 +163,8 @@ describe("Calculate 10 Best Double Possibilities", () => {
     ]);
     const rows = doubleRows({ status: "list", partners: [partner("7", 80)], note: "2 more not in this library" });
     expect(labels(rows)).toEqual(["Artist 7 \u2013 Title 7", SEPARATOR, "2 more not in this library"]);
+    // A note can be longer than the row is wide: the hover text holds all of it.
+    expect(entriesOf(rows).at(-1)?.tip).toBe("2 more not in this library");
   });
 
   it("asks which player once one is picked, and offers the way back", () => {

@@ -45,8 +45,8 @@ pub struct DoublePartner {
     pub fit: Option<f64>,
     /// The searcher's own score for the pair, 0 to 100.
     pub score: f64,
-    /// Steps apart on the key wheel.
-    pub key_distance: Option<i64>,
+    /// Steps apart on the key wheel; the searcher sends it as a float.
+    pub key_distance: Option<f64>,
     /// How far apart the tempos are, in percent.
     pub bpm_diff_pct: Option<f64>,
 }
@@ -118,7 +118,7 @@ fn partners_from_reply(library: &Library, seed: &str, reply: &Value) -> DoublePa
             row,
             fit: candidate.get("fit").and_then(Value::as_f64),
             score: candidate.get("score").and_then(Value::as_f64).unwrap_or(0.0),
-            key_distance: candidate.get("key_distance").and_then(Value::as_i64),
+            key_distance: candidate.get("key_distance").and_then(Value::as_f64),
             bpm_diff_pct: candidate.get("bpm_diff_pct").and_then(Value::as_f64),
         });
     }
@@ -297,13 +297,48 @@ mod tests {
         let titles: Vec<&str> = found.partners.iter().map(|p| p.row.title.as_str()).collect();
         assert_eq!(titles, ["Second", "First"], "the searcher's order, the unknown track and the seed itself left out, cut to the limit");
         assert_eq!(found.partners[0].fit, Some(87.2));
-        assert_eq!(found.partners[0].key_distance, Some(1));
+        assert_eq!(found.partners[0].key_distance, Some(1.0));
         assert_eq!(found.partners[1].fit, None, "a pair with no percentage has none");
         assert_eq!(found.partners[0].row.track_no, 1);
         assert_eq!(found.partners[1].row.track_no, 2);
         assert_eq!(found.missing, 1);
         assert!(found.pro_pending);
         assert_eq!(found.issue, None);
+    }
+
+    #[test]
+    fn a_reply_shaped_like_the_real_searchers_reads_whole() {
+        // Copied from what POST /suggest/partners answered on the real library (2026-12-18): floats where a whole number
+        // could stand, a null percentage because the seed has no profile, and a summary object named "fit" at the top.
+        let body = json!({
+            "seed": { "id": "10", "title": "Seed", "artist": "A", "bpm": 174.0, "camelot": "5A", "energy": 6, "duration_sec": 281.0, "has_file": true },
+            "mode": "double",
+            "candidates": [
+                { "id": "20", "title": "First", "artist": "B", "bpm": 174.0, "camelot": "5A", "energy": 6, "duration_sec": 274.0, "has_file": true,
+                  "score": 100.0, "key_distance": 0.0, "transition_type": "SAME", "bpm_diff_pct": 0.0, "energy_diff": 0, "pro": null, "followed": 0, "fit": null },
+                { "id": "30", "title": "Second", "artist": "C", "bpm": 175.0, "camelot": "4A", "energy": 6, "duration_sec": 346.0, "has_file": true,
+                  "score": 97.5, "key_distance": 1.0, "transition_type": "ADJ", "bpm_diff_pct": 0.57, "energy_diff": 0, "pro": null, "followed": 0, "fit": null },
+            ],
+            "pool": 16670,
+            "passed_stage1": 3758,
+            "pro_pending": false,
+            "issue": null,
+            "fit": { "scored": 0, "unprofiled": 3732, "model": true, "seed_profiled": false },
+        })
+        .to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let found = find(&library(), &address, "10", 10).unwrap();
+        request.join().unwrap();
+
+        assert_eq!(found.partners.len(), 2);
+        assert_eq!(found.partners[0].fit, None, "no profile, no percentage");
+        assert_eq!(found.partners[0].key_distance, Some(0.0));
+        assert_eq!(found.partners[1].key_distance, Some(1.0));
+        assert_eq!(found.partners[1].bpm_diff_pct, Some(0.57));
+        assert_eq!(found.partners[0].score, 100.0);
+        assert_eq!(found.issue, None);
+        assert!(!found.pro_pending);
+        assert_eq!(found.missing, 0);
     }
 
     #[test]

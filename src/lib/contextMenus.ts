@@ -707,6 +707,8 @@ export interface DoubleMenuPartner {
   artist: string;
   /** The ear's percentage, when the searcher has one. */
   fit: number | null;
+  /** Key and tempo as a short line (`5A · 174`), empty when the track has neither. */
+  facts: string;
   /** What the hover text says about the pair: key, tempo, scores. */
   tip: string;
 }
@@ -753,14 +755,18 @@ export function doubleRows(menu: DoubleMenu): readonly MenuRow<TrackAction>[] {
         { label: "Try again", action: "doublePartners", keepOpen: true },
       ];
     case "list": {
+      // Few tracks have a percentage so far, and a column of dashes says nothing:
+      // where none of the ten has one, the row shows what the order rests on.
+      const anyFit = menu.partners.some((partner) => partner.fit !== null);
       const rows: MenuRow<TrackAction>[] = menu.partners.map((partner) => ({
         label: doublePartnerName(partner),
         action: `doublePick:${partner.id}` as const,
-        detail: partner.fit === null ? "\u2013" : `${Math.round(partner.fit)}%`,
+        detail:
+          partner.fit !== null ? `${Math.round(partner.fit)}%` : anyFit || partner.facts === "" ? "\u2013" : partner.facts,
         tip: partner.tip,
         keepOpen: true,
       }));
-      if (menu.note) rows.push(SEPARATOR, { label: menu.note, action: null });
+      if (menu.note) rows.push(SEPARATOR, { label: menu.note, action: null, tip: menu.note });
       return rows.length > 0 ? rows : [{ label: "No partner found", action: null }];
     }
     case "where":
