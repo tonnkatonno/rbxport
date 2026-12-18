@@ -586,6 +586,16 @@ impl LinkExport {
         self.beacon.players().iter().any(|player| takes_stems(&player.name))
     }
 
+    /// The tracks of ours the players hold, as `(player number, track id)`,
+    /// in player order: what each says it has loaded from us.
+    pub fn loaded_tracks(&self) -> Vec<(u8, u32)> {
+        self.beacon
+            .players()
+            .into_iter()
+            .filter_map(|player| player.loaded.map(|track| (player.number, track)))
+            .collect()
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let players = self.beacon.players();
         let stem_ready = self.stem_ready(&players);

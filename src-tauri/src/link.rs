@@ -364,6 +364,26 @@ impl Source for StateSource {
             .unwrap_or_default()
     }
 
+    /// The players that hold a track of ours, while the double-drop searcher is there to ask: the partner lists of the
+    /// `extras` folder are made for these ([`crate::double_partners`]).
+    fn partner_decks(&self) -> Vec<(u8, u32)> {
+        let Some(state) = self.0.upgrade() else { return Vec::new() };
+        if !crate::double_partners::listening() {
+            return Vec::new();
+        }
+        state.with_link(Session::loaded_tracks).unwrap_or_default()
+    }
+
+    /// The best double-drop partners of a track, from the searcher; none when it is not running.
+    fn double_partners(&self, seed: u32) -> Vec<u32> {
+        let Some(state) = self.0.upgrade() else { return Vec::new() };
+        let Ok(library) = state.library() else { return Vec::new() };
+        if !crate::double_partners::listening() {
+            return Vec::new();
+        }
+        crate::double_partners::partner_ids(&library, seed, 10)
+    }
+
     fn artist_role_names(&self, role: rbl_link::ArtistRole) -> Vec<(u32, String)> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
         let role = match role {
@@ -661,6 +681,11 @@ impl Session {
         if let Some(export) = &self.export {
             export.analysis_changed();
         }
+    }
+
+    /// The tracks of ours the players hold, as `(player number, track id)`.
+    pub fn loaded_tracks(&self) -> Vec<(u8, u32)> {
+        self.export.as_ref().map_or_else(Vec::new, LinkExport::loaded_tracks)
     }
 
     /// Whether a player that takes stems is on the link.

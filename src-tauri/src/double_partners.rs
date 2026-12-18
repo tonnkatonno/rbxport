@@ -5,6 +5,9 @@
 //! ear's percentage). The track menu asks it through [`double_partners`] and shows what comes back. The tracks are looked up
 //! in this library: a partner the library does not hold cannot be loaded onto a player, so it is counted and left out.
 //!
+//! A player asks the same question through [`partner_ids`]: the `extras` folder of the player's PLAYLIST menu starts with a list
+//! for each deck that holds a track of ours (`rbl_link`'s catalog), and the list is the answer, cut to the ten the player shows.
+//!
 //! The searcher is reached over the loopback with plain HTTP/1.0, written out below. It is one request to one program on
 //! this computer; an HTTP client for it would be a dependency for the sake of a few lines.
 
@@ -27,9 +30,20 @@ use crate::state::{rows_to_dto, AppState};
 const ADDRESS: &str = "127.0.0.1:8123";
 const ADDRESS_VARIABLE: &str = "RBXPORT_DOUBLE_SEARCHER";
 const ROUTE: &str = "/suggest/partners";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
-/// A cold first answer can take a while; a menu that spins for longer is better off saying so.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long to wait for the searcher: to reach it, and then for its answer.
+#[derive(Clone, Copy)]
+struct Patience {
+    connect: Duration,
+    answer: Duration,
+}
+
+/// The track menu of the window. A cold first answer can take a while; a menu that spins for longer is better off saying so.
+const FOR_THE_MENU: Patience = Patience { connect: Duration::from_secs(2), answer: Duration::from_secs(45) };
+/// A player's list. The player shows "loading" and gives up on its own, so a slow searcher is not waited for as long.
+const FOR_A_PLAYER: Patience = Patience { connect: Duration::from_secs(1), answer: Duration::from_secs(8) };
+/// How long to look for the searcher before the partner lists of a player are left out.
+const LOOK_FOR: Duration = Duration::from_millis(200);
 const DEFAULT_LIMIT: u32 = 10;
 const MAX_LIMIT: u32 = 50;
 /// More than any answer to this question is; a program that sends more is not the searcher.
@@ -78,18 +92,55 @@ pub async fn double_partners(
     blocking("double_partners", move || find(&library, &address(), &track_id, limit)).await
 }
 
+/// The ids of the best partners of `seed` for a player's list: the library's own, best first, at most `limit`.
+///
+/// A player cannot be told why there is nothing to show, so a searcher that is not running, or cannot say, gives an empty
+/// list and a line in the log.
+pub fn partner_ids(library: &Library, seed: u32, limit: u32) -> Vec<u32> {
+    partner_ids_at(library, &address(), seed, limit)
+}
+
+fn partner_ids_at(library: &Library, address: &str, seed: u32, limit: u32) -> Vec<u32> {
+    match find_within(library, address, &seed.to_string(), limit, FOR_A_PLAYER) {
+        Ok(found) => found.partners.iter().filter_map(|partner| partner.row.id.parse().ok()).collect(),
+        Err(error) => {
+            tracing::warn!(seed, error = %error.message, "the partner search could not answer a player");
+            Vec::new()
+        }
+    }
+}
+
+/// Whether anything listens where the searcher does. The partner lists of a player are offered only then, so a player is
+/// not given a list that opens empty.
+pub fn listening() -> bool {
+    listening_at(&address())
+}
+
+fn listening_at(address: &str) -> bool {
+    address
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut found| found.next())
+        .is_some_and(|target| TcpStream::connect_timeout(&target, LOOK_FOR).is_ok())
+}
+
 fn address() -> String {
     std::env::var(ADDRESS_VARIABLE).ok().filter(|value| !value.trim().is_empty()).unwrap_or_else(|| ADDRESS.to_owned())
 }
 
 /// Asks the searcher at `address` for the best partners of `seed` and keeps the `limit` best that this library holds.
 fn find(library: &Library, address: &str, seed: &str, limit: u32) -> AppResult<DoublePartners> {
+    find_within(library, address, seed, limit, FOR_THE_MENU)
+}
+
+/// [`find`], waiting as long as `patience` says.
+fn find_within(library: &Library, address: &str, seed: &str, limit: u32, patience: Patience) -> AppResult<DoublePartners> {
     if library.row_of(seed).is_none() {
         return Err(AppError::new(ErrorKind::NotFound, "That track is not in the library."));
     }
     // Asked for more than shown: a track the searcher names and this library lacks must not leave the list short.
     let asked = limit.saturating_mul(2).min(MAX_LIMIT);
-    let (status, body) = post_json(address, ROUTE, &json!({ "seed_id": seed, "limit": asked }))?;
+    let (status, body) = post_json(address, ROUTE, &json!({ "seed_id": seed, "limit": asked }), patience)?;
     let reply: Value = serde_json::from_slice(&body).map_err(|_| unreadable())?;
     if status != 200 {
         return Err(refusal(status, &reply));
@@ -154,7 +205,7 @@ fn refusal(status: u16, reply: &Value) -> AppError {
 }
 
 /// One POST of `body` as JSON to `route` of the searcher, as its status and body.
-fn post_json(address: &str, route: &str, body: &Value) -> AppResult<(u16, Vec<u8>)> {
+fn post_json(address: &str, route: &str, body: &Value, patience: Patience) -> AppResult<(u16, Vec<u8>)> {
     let down = || {
         AppError::new(
             ErrorKind::NotFound,
@@ -162,10 +213,10 @@ fn post_json(address: &str, route: &str, body: &Value) -> AppResult<(u16, Vec<u8
         )
     };
     let target: SocketAddr = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or_else(down)?;
-    let mut stream = TcpStream::connect_timeout(&target, CONNECT_TIMEOUT).map_err(|_| down())?;
+    let mut stream = TcpStream::connect_timeout(&target, patience.connect).map_err(|_| down())?;
     let silent = |_| AppError::new(ErrorKind::NotFound, "Double Possibilities did not answer in time.");
-    stream.set_write_timeout(Some(CONNECT_TIMEOUT)).map_err(silent)?;
-    stream.set_read_timeout(Some(ANSWER_TIMEOUT)).map_err(silent)?;
+    stream.set_write_timeout(Some(patience.connect)).map_err(silent)?;
+    stream.set_read_timeout(Some(patience.answer)).map_err(silent)?;
     let payload = body.to_string();
     // HTTP/1.0 with `Connection: close`: the answer is the bytes up to the close, never chunked.
     let request = format!(
@@ -392,6 +443,38 @@ mod tests {
         let error = find(&library(), "127.0.0.1:1", "12345", 10).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("not in the library"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_player_is_given_the_library_ids_in_the_searchers_order() {
+        let body = json!({ "candidates": [{ "id": "30" }, { "id": "999" }, { "id": "20" }, { "id": "10" }, { "id": "40" }] }).to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let ids = partner_ids_at(&library(), &address, 10, 3);
+        request.join().unwrap();
+        assert_eq!(ids, [30, 20, 40], "the searcher's order, the track the library lacks and the seed itself left out");
+    }
+
+    #[test]
+    fn a_player_is_given_nothing_when_the_searcher_cannot_say() {
+        // Nothing listens there.
+        let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        assert_eq!(partner_ids_at(&library(), &address, 10, 10), Vec::<u32>::new());
+        // A searcher that answers with something else.
+        let (address, request) = searcher(http("200 OK", "<html>no</html>"));
+        assert_eq!(partner_ids_at(&library(), &address, 10, 10), Vec::<u32>::new());
+        request.join().unwrap();
+        // A track the library does not hold is not asked about at all.
+        assert_eq!(partner_ids_at(&library(), "127.0.0.1:1", 12345, 10), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn the_searcher_is_found_by_whether_anything_listens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        assert!(listening_at(&address));
+        drop(listener);
+        assert!(!listening_at(&address));
+        assert!(!listening_at("not an address"));
     }
 
     #[test]
