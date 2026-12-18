@@ -341,6 +341,25 @@ impl LinkSession {
         let column = (Self::number(message, 6) != 0 && Self::number(message, 7) != 0)
             .then(|| TrackColumn::from_id(Self::number(message, 7)));
         let use_sort_column = message.arguments.len() == 6;
+        // A track list keeps the field that rekordbox shows beside each title
+        // (the comment, unless the player's sort picks another), also for a
+        // classic player such as the CDJ-2000NXS2. The bare title below is
+        // for the one row a metadata or track-info menu names the track in.
+        let listed_tracks = matches!(
+            self.menus.get(&location),
+            Some(Menu::Library { query: Query::Tracks { .. }, .. })
+        );
+        if listed_tracks {
+            tracing::debug!(
+                player = self.player,
+                extended = self.extended,
+                arguments = message.arguments.len(),
+                column = ?column,
+                offset,
+                limit,
+                "a track list is drawn"
+            );
+        }
         let mut out = vec![Message::new(
             message.transaction,
             kind::RENDER_HEADER,
@@ -355,7 +374,7 @@ impl LinkSession {
                     // bare 0x0004 row. The extended composite TRACK type is
                     // understood by CDJs but ignored by clients such as
                     // alphatheta-connect/Now Playing.
-                    if !self.extended && row.item_type == item_type::TRACK {
+                    if !self.extended && !listed_tracks && row.item_type == item_type::TRACK {
                         row.item_type = item_type::TITLE;
                         row.text2.clear();
                     }

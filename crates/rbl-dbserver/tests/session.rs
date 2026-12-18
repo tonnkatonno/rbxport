@@ -1440,6 +1440,37 @@ fn background_metadata_does_not_replace_the_browser_menu() {
     assert_eq!(info.len(), 18);
 }
 
+/// What a CDJ-2000NXS2 sends to read a list: the one-argument setup, and a
+/// six-argument render.
+#[test]
+fn a_classic_player_is_listed_the_comment_beside_each_title() {
+    let mut s = session();
+    s.handle(&numbers(kind::SETUP, 0xffff_fffe, &[2]));
+    let header = s.handle(&numbers(kind::TRACK_MENU, 0x100, &[CTX, 0]));
+    let Argument::Number(count) = header[0].arguments[1] else {
+        panic!("{header:?}")
+    };
+    assert_eq!(count, 1);
+    let rendered = s.handle(&numbers(kind::RENDER, 0x101, &[CTX, 0, count, 0, count, 0]));
+    let row = &rendered[1];
+    assert_eq!(row.kind, kind::MENU_ITEM, "{rendered:?}");
+    assert_eq!(row.arguments.len(), 12);
+    assert_eq!(row.arguments[3], Argument::String(the_track().title));
+    assert_eq!(row.arguments[5], Argument::String("Em - 156".into()));
+    assert_eq!(
+        row.arguments[6],
+        Argument::Number(rbl_dbserver::item::item_type::TRACK)
+    );
+
+    // The title the player is told of in a track's metadata stays bare.
+    let (_, rows) = browse(&mut s, kind::METADATA, &[CTX, TRACK]);
+    assert_eq!(
+        rows[0].arguments[6],
+        Argument::Number(rbl_dbserver::item::item_type::TITLE)
+    );
+    assert_eq!(rows[0].arguments[5], Argument::String(String::new()));
+}
+
 #[test]
 fn legacy_client_gets_a_bare_title_in_twelve_field_rows() {
     let mut s = session();
