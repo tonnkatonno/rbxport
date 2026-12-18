@@ -55,8 +55,10 @@ export interface DragAutoscroll {
 /**
  * Drives `autoscrollStep` the way rekordbox's drag does: one step for each
  * real pointer move, and one every `AUTOSCROLL_REPEAT_MS` while the pointer
- * rests in a zone. Browsers repeat `dragover` on their own schedule while the
- * pointer rests, so a `dragover` at an unchanged position is left to the timer.
+ * rests in a zone. Some browsers repeat `dragover` on their own schedule while
+ * the pointer rests (WebKitGTK does not), so a `dragover` at an unchanged
+ * position is left to the timer. WebKit sends `dragenter` instead of `dragover`
+ * when the pointer crosses into another element, so feed both.
  */
 export function createDragAutoscroll(
   rows: () => { top: number; bottom: number } | null,

@@ -9,15 +9,18 @@ import { SearchField } from "@/components/SearchField";
 import { TREE_SEARCH_OPTIONS } from "@/lib/search";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import styles from "./TreeView.module.css";
 import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SmartListIcon } from "@/components/icons";
 import { ContextMenu } from "@/components/ContextMenu";
 import { deviceTreeMenu, treeMenu, type MenuTarget } from "@/lib/contextMenus";
 import {
-  branchIds, childrenOf, containerOf, emptySources, newlyClosed, nodesForSource, sourceOf,
+  branchIds, childrenOf, containerOf, emptySources, moveEdgeAt, newlyClosed, nodesForSource, sourceOf,
   subtreeIds, toggle, visibleNodes, searchTree, type TreeSearchScope, type Source,
 } from "@/lib/tree";
+import { createDragAutoscroll } from "@/lib/dragAutoscroll";
+import { useEventCallback } from "@/store/useEventCallback";
 import { SourceRail } from "./SourceRail";
 import { browseListVars } from "@/lib/preferences";
 import { usePreferences } from "@/store/usePreferences";
@@ -187,16 +190,8 @@ const Row = memo(function Row({
     if (onMoveOver) {
       e.preventDefault();
       e.dataTransfer.dropEffect = "move";
-      const box = e.currentTarget.getBoundingClientRect();
-      const third = box.height / 3;
       // A folder's middle swallows the node; its edges place it alongside.
-      const edge =
-        node.kind === "folder" && e.clientY > box.top + third && e.clientY < box.bottom - third
-          ? "into"
-          : e.clientY > box.top + box.height / 2
-            ? "below"
-            : "above";
-      onMoveOver(node, edge);
+      onMoveOver(node, moveEdgeAt(node.kind, e.currentTarget.getBoundingClientRect(), e.clientY));
       return;
     }
     // A file drag from outside the app: `dataTransfer.files` is empty
@@ -221,6 +216,9 @@ const Row = memo(function Row({
       data-selected={selected || undefined}
       data-kind={node.kind}
       data-file-drop-playlist={fileDroppable ? node.id : undefined}
+      // Which node the pane's autoscroll finds under the pointer once the rows
+      // have moved beneath it.
+      data-node-id={node.id}
       data-ejecting={ejecting || undefined}
       style={{ paddingLeft: `${14 + node.depth * 20}px` }}
       // A note is information, not a place: nothing to select.
@@ -710,6 +708,71 @@ export const TreeView = memo(function TreeView({
     row?.scrollIntoView({ block: "start" });
   }, [selectedId]);
 
+  // While a node or tracks are carried, the pane scrolls as the pointer rests
+  // near its top or bottom edge, so a node can be put down far from where it
+  // was picked up: the same zone and pace as the track list's reorder drag.
+  //
+  // [OBS WebKitGTK 2.54.3, GTK 3.24, X11, 2026-12-18; a draggable list in a
+  // plain page and this tree on the mock backend, driven with XTest] This is
+  // the only way to scroll during the drag. Six wheel notches in a drag gave
+  // the page no `wheel` event and moved nothing (the same notches with no
+  // drag gave `wheel` events and scrolled), and WebKit's own edge autoscroll
+  // did not move an `overflow: auto` box in 2.6s resting at its edge. The
+  // page hears from the drag only when the pointer moves: `dragenter` rather
+  // than `dragover` as it crosses into another row, no repeat while it rests,
+  // and nothing when the list scrolls under it, so a drop then goes to the
+  // row last entered. Hence `dragenter` feeds the autoscroll as well as
+  // `dragover`, and each step moves a node's marker by hand.
+  /**
+   * The pane scrolled under a pointer that stayed put: the row now beneath it
+   * takes the marker, as if the pointer had moved onto it. Done in the same
+   * task as the scroll, so no frame draws the marker on the row that left.
+   * Only for a node picked up in this tree; the drop reads the marker.
+   */
+  const followPointer = useEventCallback((clientX: number, clientY: number) => {
+    if (moving === null) return;
+    const row = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>("[data-node-id]");
+    const node = row ? visible.find((n) => n.id === row.dataset.nodeId) : undefined;
+    if (!row || !node) return;
+    flushSync(() => onMoveOver(node, moveEdgeAt(node.kind, row.getBoundingClientRect(), clientY)));
+  });
+  const [autoscroll] = useState(() =>
+    createDragAutoscroll(
+      () => {
+        const pane = list.current;
+        if (!pane) return null;
+        const top = pane.getBoundingClientRect().top + pane.clientTop;
+        return { top, bottom: top + pane.clientHeight };
+      },
+      (dy) => {
+        const pane = list.current;
+        if (!pane) return false;
+        const before = pane.scrollTop;
+        pane.scrollTop = before + dy;
+        return pane.scrollTop !== before;
+      },
+      followPointer,
+    ),
+  );
+  // A drag that ends anywhere ends the scrolling: a drop elsewhere, or the
+  // source's `dragend`, which may be in the other tree.
+  useEffect(() => {
+    const stop = () => autoscroll.stop();
+    window.addEventListener("dragend", stop, true);
+    window.addEventListener("drop", stop, true);
+    return () => {
+      window.removeEventListener("dragend", stop, true);
+      window.removeEventListener("drop", stop, true);
+      autoscroll.stop();
+    };
+  }, [autoscroll]);
+  /** A drag over the pane that is worth scrolling for: tracks, or a node of either tree. */
+  const carriedOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (moving !== null || dragging || e.dataTransfer.types.includes(TREE_NODE_DRAG)) {
+      autoscroll.move(e.clientX, e.clientY);
+    }
+  };
+
   return (
     <nav className={styles.tree} aria-label="Library" data-browser-pane="tree" data-browser-side={side}>
       <SourceRail
@@ -724,7 +787,18 @@ export const TreeView = memo(function TreeView({
       <div className={styles.content}>
       <SearchField className={styles.search} value={query} onChange={setQuery} scope={scope} onScopeChange={setScope}
         options={TREE_SEARCH_OPTIONS} menuWidth={154} label="Search library tree" scopeLabel="Tree search scope" />
-      <div className={styles.nodes} role="tree" ref={list} style={listVars}>
+      <div
+        className={styles.nodes}
+        role="tree"
+        ref={list}
+        style={listVars}
+        onDragEnter={carriedOver}
+        onDragOver={carriedOver}
+        onDragLeave={(e) => {
+          // From one of the pane's rows to another is not leaving it.
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) autoscroll.stop();
+        }}
+      >
         {visible.map((node) => (
           <Row
             key={node.id}

@@ -96,6 +96,22 @@ export function subtreeIds(nodes: readonly TreeNode[], node: TreeNode): Set<stri
   return ids;
 }
 
+/**
+ * Where a node picked up in the tree would be put by a drop at `clientY` over
+ * a row: `into` a folder when the pointer is in the folder's middle third,
+ * otherwise above or below the row by which half of it the pointer is in.
+ */
+export function moveEdgeAt(
+  kind: TreeNode["kind"],
+  row: { top: number; bottom: number },
+  clientY: number,
+): "above" | "below" | "into" {
+  const height = row.bottom - row.top;
+  const third = height / 3;
+  if (kind === "folder" && clientY > row.top + third && clientY < row.bottom - third) return "into";
+  return clientY > row.top + height / 2 ? "below" : "above";
+}
+
 /** A node can be collapsed only if something sits under it. */
 export function hasChildren(nodes: readonly TreeNode[], index: number): boolean {
   const node = nodes[index];

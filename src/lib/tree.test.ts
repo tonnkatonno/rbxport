@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import {
   RELATED_NODES, TAG_LIST_NODE, branchIds, childrenOf, containerOf, emptySources, hasChildren,
-  newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
+  moveEdgeAt, newlyClosed, nodesForSource, parentFor, relatedCriterionOf, sourceOf, subtreeIds, toggle,
   visibleNodes, withSources, searchTree,
 } from "./tree";
 
@@ -446,5 +446,30 @@ describe("searchTree", () => {
     expect(searchTree(nodes, "house", "folder").map(n => n.id)).toEqual(["root", "folder"]);
     expect(searchTree(nodes, "", "folder")).toEqual(nodes);
     expect(searchTree(nodes, "missing", "all")).toEqual([]);
+  });
+});
+
+describe("moveEdgeAt", () => {
+  // A row from y=100 to y=130: thirds at 110 and 120, halves at 115.
+  const row = { top: 100, bottom: 130 };
+
+  it("puts a node into a folder from the folder's middle third", () => {
+    expect(moveEdgeAt("folder", row, 111)).toBe("into");
+    expect(moveEdgeAt("folder", row, 115)).toBe("into");
+    expect(moveEdgeAt("folder", row, 119)).toBe("into");
+  });
+
+  it("places it beside the folder from the outer thirds, by which half it is in", () => {
+    expect(moveEdgeAt("folder", row, 101)).toBe("above");
+    expect(moveEdgeAt("folder", row, 110)).toBe("above");
+    expect(moveEdgeAt("folder", row, 120)).toBe("below");
+    expect(moveEdgeAt("folder", row, 129)).toBe("below");
+  });
+
+  it("never puts a node into a playlist, only above or below it", () => {
+    expect(moveEdgeAt("playlist", row, 115)).toBe("above");
+    expect(moveEdgeAt("playlist", row, 116)).toBe("below");
+    expect(moveEdgeAt("smartPlaylist", row, 101)).toBe("above");
+    expect(moveEdgeAt("smartPlaylist", row, 129)).toBe("below");
   });
 });

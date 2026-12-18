@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TreeNode } from "@/ipc/types";
+import { TREE_ROOT, type TreeNode } from "@/ipc/types";
 import { TreeView } from "./TreeView";
 
 declare global {
@@ -115,5 +115,232 @@ describe("TreeView playlist marked for a player's TAG TRACK", () => {
     openMenu("Set");
     expect(row("Add To Shortcut")).toBeDefined();
     expect(row("Add Tracks Tagged on Players")).toBeUndefined();
+  });
+});
+
+describe("TreeView drags near the pane's edge", () => {
+  const NODE_DRAG = "application/x-rbx-tree-node";
+  const ROW_H = 25;
+  const PANE_TOP = 100;
+  const PANE_H = 300;
+  const heading: TreeNode = { id: "playlists", name: "Playlists", kind: "collection", depth: 0 };
+  const sets = (count: number): TreeNode[] => Array.from({ length: count }, (_, i) => ({
+    id: String(1000 + i), name: `Set ${String(i)}`, kind: "playlist" as const, depth: 1, childCount: 1,
+  }));
+  const rect = (top: number, bottom: number) =>
+    ({ top, bottom, left: 0, right: 200, width: 200, height: bottom - top, x: 0, y: top, toJSON: () => ({}) });
+
+  /**
+   * jsdom has no layout, so the pane gets one: a 300px window at y=100 over
+   * rows 25px tall, scrolled by `scrollTop` like a real box (clamped to its
+   * content), with the rows and the point-to-row lookup following it.
+   */
+  function layOut(content: number) {
+    const pane = host.querySelector<HTMLElement>("[role='tree']");
+    if (!pane) throw new Error("no pane");
+    let scrollTop = 0;
+    Object.defineProperty(pane, "clientHeight", { configurable: true, value: PANE_H });
+    Object.defineProperty(pane, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => { scrollTop = Math.min(Math.max(value, 0), content - PANE_H); },
+    });
+    pane.getBoundingClientRect = () => rect(PANE_TOP, PANE_TOP + PANE_H);
+    const rows = [...host.querySelectorAll<HTMLElement>("[role='treeitem']")];
+    rows.forEach((row, i) => {
+      row.getBoundingClientRect = () => {
+        const top = PANE_TOP + i * ROW_H - scrollTop;
+        return rect(top, top + ROW_H);
+      };
+    });
+    document.elementFromPoint = (_x: number, y: number) => rows[Math.floor((y - PANE_TOP + scrollTop) / ROW_H)] ?? null;
+    return { pane, rows, scrollTop: () => scrollTop };
+  }
+
+  /** A drag event as WebKit sends it: the pointer, and the types the drag carries. */
+  function drag(type: string, at: { x?: number; y?: number; types?: string[]; related?: Element | null } = {}) {
+    const event = new MouseEvent(type, {
+      bubbles: true, cancelable: true, clientX: at.x ?? 50, clientY: at.y ?? 0, relatedTarget: at.related ?? null,
+    });
+    Object.defineProperty(event, "dataTransfer", {
+      value: {
+        dropEffect: "none", effectAllowed: "none", types: at.types ?? [], files: [],
+        setData: () => {}, getData: () => "",
+      },
+    });
+    return event;
+  }
+
+  const renderTree = (nodes: readonly TreeNode[], props: Partial<React.ComponentProps<typeof TreeView>> = {}) =>
+    act(() => root.render(<TreeView nodes={nodes} selectedId={null} onSelect={() => {}} {...props} />));
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    Reflect.deleteProperty(document, "elementFromPoint");
+  });
+
+  // Rows 0..39 stand 25px apart from the pane's top, the heading first.
+  const LONG = [heading, ...sets(40)];
+  const CONTENT = LONG.length * ROW_H;
+
+  it("scrolls a node's pane while it rests near the bottom edge, a step every 100ms", () => {
+    const onMoveNode = vi.fn();
+    renderTree(LONG, { onMoveNode });
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+
+    // 5px above the pane's bottom edge: 25px into the 30px zone.
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 395, types: [NODE_DRAG] })); });
+    expect(scrollTop()).toBe(25);
+    // The pointer is still, and no `dragover` follows (WebKitGTK sends none): the timer carries on.
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(scrollTop()).toBe(50);
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(scrollTop()).toBe(125);
+  });
+
+  it("scrolls up from the top edge, and not at all in the middle of the pane", () => {
+    renderTree(LONG, { onMoveNode: vi.fn() });
+    const { rows, pane, scrollTop } = layOut(CONTENT);
+    pane.scrollTop = 500;
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+
+    act(() => { rows[20]?.dispatchEvent(drag("dragover", { y: 250, types: [NODE_DRAG] })); });
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(scrollTop()).toBe(500);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 10px below the top edge: 20px into the zone, upwards.
+    act(() => { rows[20]?.dispatchEvent(drag("dragover", { y: 110, types: [NODE_DRAG] })); });
+    expect(scrollTop()).toBe(480);
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(scrollTop()).toBe(460);
+  });
+
+  it("is moved by dragenter, which WebKit sends instead of dragover when the pointer crosses into another row", () => {
+    renderTree(LONG, { onMoveNode: vi.fn() });
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[12]?.dispatchEvent(drag("dragenter", { y: 395, types: [NODE_DRAG], related: rows[11] ?? null })); });
+    expect(scrollTop()).toBe(25);
+  });
+
+  it("stops at the end of the list, with nothing left running", () => {
+    renderTree(LONG, { onMoveNode: vi.fn() });
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 400, types: [NODE_DRAG] })); });
+    act(() => { vi.advanceTimersByTime(100 * 100); });
+    expect(scrollTop()).toBe(CONTENT - PANE_H);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops when the pointer leaves the pane, but not when it only crosses from row to row", () => {
+    renderTree(LONG, { onMoveNode: vi.fn() });
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 395, types: [NODE_DRAG] })); });
+    expect(scrollTop()).toBe(25);
+
+    act(() => { rows[11]?.dispatchEvent(drag("dragleave", { related: rows[12] ?? null })); });
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(scrollTop()).toBe(50);
+
+    act(() => { rows[12]?.dispatchEvent(drag("dragleave", { related: document.body })); });
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(scrollTop()).toBe(50);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops when the drag is dropped or ends, wherever that is", () => {
+    renderTree(LONG, { onMoveNode: vi.fn() });
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 395, types: [NODE_DRAG] })); });
+    act(() => { document.body.dispatchEvent(drag("drop")); });
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(scrollTop()).toBe(25);
+
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 396, types: [NODE_DRAG] })); });
+    expect(scrollTop()).toBe(51);
+    act(() => { rows[1]?.dispatchEvent(drag("dragend")); });
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(scrollTop()).toBe(51);
+  });
+
+  it("scrolls for a node picked up in the other tree, which this tree holds no move for", () => {
+    renderTree(LONG);
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 395, types: [NODE_DRAG, "text/plain"] })); });
+    expect(scrollTop()).toBe(25);
+    expect(host.querySelector("[data-move]")).toBeNull();
+  });
+
+  it("scrolls for tracks being dragged, and for no other drag", () => {
+    renderTree(LONG, { dragging: true, onDropTracks: vi.fn() });
+    const { rows, scrollTop } = layOut(CONTENT);
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 395, types: ["text/plain"] })); });
+    expect(scrollTop()).toBe(25);
+    act(() => { document.body.dispatchEvent(drag("dragend")); });
+
+    renderTree(LONG, { dragging: false });
+    act(() => { rows[12]?.dispatchEvent(drag("dragover", { y: 396, types: ["Files"] })); });
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(scrollTop()).toBe(25);
+  });
+
+  it("moves the node's marker onto the row that scrolled under the pointer, and the drop lands there", () => {
+    const onMoveNode = vi.fn();
+    renderTree(LONG, { onMoveNode });
+    const { rows } = layOut(CONTENT);
+    const moved = LONG[1];
+    act(() => { rows[1]?.dispatchEvent(drag("dragstart")); });
+
+    // Over the lower half of row 11, at the bottom edge: the pointer's own row takes the line first,
+    // and the step it starts scrolls row 12 under the pointer, which is where the line is left.
+    act(() => { rows[11]?.dispatchEvent(drag("dragover", { y: 395, types: [NODE_DRAG] })); });
+    expect(rows[12]?.dataset.move).toBe("below");
+    expect(rows[11]?.dataset.move).toBeUndefined();
+
+    // The pointer rests and the list goes on moving under it: the line goes on with it.
+    act(() => { vi.advanceTimersByTime(100); });
+    expect(rows[13]?.dataset.move).toBe("below");
+    expect(rows[12]?.dataset.move).toBeUndefined();
+
+    // The drop is delivered to the row last entered, as WebKit does, and lands where the line is.
+    act(() => { rows[11]?.dispatchEvent(drag("drop", { y: 395, types: [NODE_DRAG] })); });
+    expect(onMoveNode).toHaveBeenCalledTimes(1);
+    expect(onMoveNode).toHaveBeenCalledWith(moved, TREE_ROOT, 12);
+  });
+
+  it("still takes a drop into a folder from its middle, and above or below a playlist by its halves", () => {
+    const folder: TreeNode = { id: "f", name: "Gigs", kind: "folder", depth: 1 };
+    const nodes: TreeNode[] = [heading, folder, ...sets(3)];
+    const moved = nodes[3];
+    const onMoveNode = vi.fn();
+    renderTree(nodes, { onMoveNode });
+    const { rows } = layOut(CONTENT);
+
+    // Row 1 is the folder, at y=125..150: its middle takes the node in, its outer thirds sit alongside.
+    act(() => { rows[3]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[1]?.dispatchEvent(drag("dragover", { y: 137, types: [NODE_DRAG] })); });
+    expect(rows[1]?.dataset.move).toBe("into");
+    act(() => { rows[1]?.dispatchEvent(drag("drop", { y: 137, types: [NODE_DRAG] })); });
+    expect(onMoveNode).toHaveBeenLastCalledWith(moved, "f", 0);
+
+    // Row 2 is a playlist at y=150..175: the upper half is above it.
+    act(() => { rows[3]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[2]?.dispatchEvent(drag("dragover", { y: 155, types: [NODE_DRAG] })); });
+    expect(rows[2]?.dataset.move).toBe("above");
+    act(() => { rows[2]?.dispatchEvent(drag("drop", { y: 155, types: [NODE_DRAG] })); });
+    expect(onMoveNode).toHaveBeenLastCalledWith(moved, TREE_ROOT, 1);
+
+    // And the lower half is below it.
+    act(() => { rows[3]?.dispatchEvent(drag("dragstart")); });
+    act(() => { rows[2]?.dispatchEvent(drag("dragover", { y: 170, types: [NODE_DRAG] })); });
+    expect(rows[2]?.dataset.move).toBe("below");
+    act(() => { rows[2]?.dispatchEvent(drag("drop", { y: 170, types: [NODE_DRAG] })); });
+    expect(onMoveNode).toHaveBeenLastCalledWith(moved, TREE_ROOT, 2);
   });
 });
