@@ -1916,9 +1916,17 @@ function AppBody() {
   // the backend likewise: the lists over LINK are made there, and so is what the right-click menu is not asked for.
   const partnerListLength = stickDefaults.partnerListLength;
   const partnersNarrowed = stickDefaults.partnersNarrowed;
+  const partnerPick = stickDefaults.partnerPick;
+  const partnerOrder = stickDefaults.partnerOrder;
+  const partnerScoreColumn = stickDefaults.partnerScoreColumn;
   useEffect(() => {
-    void (async () => (await getBackend()).setDoubleSettings(partnerListLength, partnersNarrowed))();
-  }, [partnerListLength, partnersNarrowed]);
+    void (async () =>
+      (await getBackend()).setDoubleSettings(partnerListLength, partnersNarrowed, {
+        pick: partnerPick,
+        order: partnerOrder,
+        score: partnerScoreColumn,
+      }))();
+  }, [partnerListLength, partnersNarrowed, partnerPick, partnerOrder, partnerScoreColumn]);
   // And the folders kept in an order, with the language their names are compared in: a list made in one by the searcher or over LINK
   // is put where the order puts it there, with this window not even open on it.
   useEffect(() => {

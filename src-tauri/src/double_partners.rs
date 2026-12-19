@@ -12,8 +12,10 @@
 //! lists for each deck that holds a track of ours, one of doubles and one of transitions (`rbl_link`'s catalog), and each list
 //! is the answer, cut to the length the user chose.
 //!
-//! Two things are the user's to choose ([`Settings`], from Preferences): how long the lists are, and whether the searcher's own
-//! narrowing of the library (the part its REVIEW picks its pairs from) holds for them. The window sends them when it starts and
+//! These things are the user's to choose ([`Settings`], from Preferences): how long the lists are, whether the searcher's own
+//! narrowing of the library (the part its REVIEW picks its pairs from) holds for them, what the best ones are picked by ([`Pick`]:
+//! the ear's percentage, the pair score of the searcher's double bar, or any that fit), what the list is ordered by when it is
+//! shown ([`Order`]), and whether the menu shows the pair score as a column. The window sends them when it starts and
 //! whenever they change, as it does for [`crate::newest_first`], and the menu and the players read them from here.
 //!
 //! The searcher is reached over the loopback with plain HTTP/1.0, written out below. It is one request to one program on
@@ -44,12 +46,17 @@ const ROUTE: &str = "/suggest/partners";
 struct Patience {
     connect: Duration,
     answer: Duration,
+    /// How long the searcher may spend working out pair scores for the answer, in seconds. What it has not got to is finished in
+    /// its own time, so the next answer has it.
+    scoring: f64,
+    /// Whether the answer is for a list that shows the score as a column (the track menu does, a player's list has no columns).
+    column: bool,
 }
 
 /// The track menu of the window. A cold first answer can take a while; a menu that spins for longer is better off saying so.
-const FOR_THE_MENU: Patience = Patience { connect: Duration::from_secs(2), answer: Duration::from_secs(45) };
+const FOR_THE_MENU: Patience = Patience { connect: Duration::from_secs(2), answer: Duration::from_secs(45), scoring: 35.0, column: true };
 /// A player's list. The player shows "loading" and gives up on its own, so a slow searcher is not waited for as long.
-const FOR_A_PLAYER: Patience = Patience { connect: Duration::from_secs(1), answer: Duration::from_secs(8) };
+const FOR_A_PLAYER: Patience = Patience { connect: Duration::from_secs(1), answer: Duration::from_secs(8), scoring: 3.0, column: false };
 /// How long to look for the searcher before the partner lists of a player are left out.
 const LOOK_FOR: Duration = Duration::from_millis(200);
 /// How many partners a list holds unless the user chose otherwise.
@@ -58,6 +65,10 @@ pub const DEFAULT_LIMIT: u32 = 10;
 pub const MAX_LIMIT: u32 = 50;
 /// More than any answer to this question is; a program that sends more is not the searcher.
 const MAX_REPLY: u64 = 4 * 1024 * 1024;
+/// A list picked by the pair score is picked from the closest tracks by the ear's percentage, since a score is worked out for a pair at a
+/// time: this many at the least, and this many times the length shown.
+const SHORTLIST_MIN: u32 = 60;
+const SHORTLIST_FACTOR: u32 = 3;
 
 /// What the searcher is asked about a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +79,53 @@ pub enum Kind {
     Transition,
 }
 
+/// What the best partners of a double are picked by. A transition has no such choice: the searcher's database order is the only one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pick {
+    /// The ear's percentage, with the taste the searcher's REVIEW tab sets.
+    #[default]
+    Ear,
+    /// The pair score the searcher's double bar shows. Working a score out takes a few tenths of a second a pair, so the searcher
+    /// scores the best few dozen by the ear and picks from those.
+    Score,
+    /// Any that fit: the searcher's gate has already left only the tracks whose key, tempo and energy do.
+    Random,
+}
+
+impl Pick {
+    /// What Preferences keep: `ear`, `score` or `random`; anything else is the default.
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "score" => Self::Score,
+            "random" => Self::Random,
+            _ => Self::Ear,
+        }
+    }
+}
+
+/// What a list of doubles is ordered by when it is shown, after the best have been picked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Order {
+    /// The ear's percentage, highest first.
+    #[default]
+    Ear,
+    /// The pair score, highest first.
+    Score,
+    /// As the searcher ranked them when it picked.
+    Picked,
+}
+
+impl Order {
+    /// What Preferences keep: `ear`, `score` or `picked`; anything else is the default.
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "score" => Self::Score,
+            "picked" => Self::Picked,
+            _ => Self::Ear,
+        }
+    }
+}
+
 /// What the user chose for the lists, in Preferences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -76,26 +134,58 @@ pub struct Settings {
     /// Whether the searcher's narrowing holds for the lists: its REVIEW picks its pairs from a part of the library the user
     /// ticked, and the partners then come from that part too. On unless the user turned it off.
     pub narrowed: bool,
+    /// What the best doubles are picked by.
+    pub pick: Pick,
+    /// What a list of doubles is ordered by when it is shown.
+    pub order: Order,
+    /// Whether the track menu shows the pair score as a column, which has the searcher work the scores out.
+    pub score: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { length: DEFAULT_LIMIT, narrowed: true }
+        Self { length: DEFAULT_LIMIT, narrowed: true, pick: Pick::default(), order: Order::default(), score: true }
     }
 }
 
 impl Settings {
-    /// The settings for what the window sent; a length out of range is the nearest one that is not.
+    /// The settings for what the window sent; a length out of range is the nearest one that is not. Picking, ordering and the score
+    /// column are what they are until [`Settings::choosing`] says otherwise.
     pub fn new(length: u32, narrowed: bool) -> Self {
-        Self { length: length.clamp(1, MAX_LIMIT), narrowed }
+        Self { length: length.clamp(1, MAX_LIMIT), narrowed, ..Self::default() }
+    }
+
+    /// These settings with what the best are picked by, what the list is ordered by, and whether the score is a column.
+    #[must_use]
+    pub fn choosing(self, pick: Pick, order: Order, score: bool) -> Self {
+        Self { pick, order, score, ..self }
+    }
+
+    /// Whether the answer needs the searcher to work pair scores out: a list that shows them, or one picked or ordered by them.
+    fn wants_scores(self, column: bool) -> bool {
+        self.pick == Pick::Score || self.order == Order::Score || (column && self.score)
     }
 }
 
-/// The lists' length and narrowing, as Preferences keeps them. The window sends them when it starts and whenever they change.
+/// The lists' settings, as Preferences keep them. The window sends them when it starts and whenever they change. `pick`, `order`
+/// and `score` come as text and a flag, and a window that does not send them (an older one) leaves them as they were.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, reason = "Tauri's State extractor is injected by value")]
-pub fn set_double_settings(state: State<'_, Arc<AppState>>, length: u32, narrowed: bool) {
-    *state.double_settings.lock() = Settings::new(length, narrowed);
+pub fn set_double_settings(
+    state: State<'_, Arc<AppState>>,
+    length: u32,
+    narrowed: bool,
+    pick: Option<String>,
+    order: Option<String>,
+    score: Option<bool>,
+) {
+    let mut settings = state.double_settings.lock();
+    let chosen = Settings::new(length, narrowed).choosing(
+        pick.as_deref().map_or(settings.pick, Pick::parse),
+        order.as_deref().map_or(settings.order, Order::parse),
+        score.unwrap_or(settings.score),
+    );
+    *settings = chosen;
 }
 
 impl Kind {
@@ -110,6 +200,30 @@ impl Kind {
         };
         if !narrowed {
             body["use_scope"] = json!(false);
+        }
+        body
+    }
+
+    /// [`Kind::request`] for `settings`: a double may also say what to pick the best by, and ask for the pair scores. `asked` is how
+    /// many the searcher is asked for, `shown` how many the list shows, and only those get a score for the column. A request that
+    /// wants none of it is the request it always was.
+    fn ask(self, seed: &str, asked: u32, shown: u32, settings: Settings, patience: Patience) -> Value {
+        let mut body = self.request(seed, asked, settings.narrowed);
+        if self == Self::Double {
+            match settings.pick {
+                Pick::Ear => {}
+                Pick::Score => {
+                    body["pick"] = json!("score");
+                    // By the length shown: the request is for more than that, to make up for a track the library lacks.
+                    body["shortlist"] = json!(shown.saturating_mul(SHORTLIST_FACTOR).max(SHORTLIST_MIN));
+                }
+                Pick::Random => body["pick"] = json!("random"),
+            }
+            if settings.wants_scores(patience.column) {
+                body["with_score"] = json!(true);
+                body["score_top"] = json!(shown.max(1));
+                body["score_budget"] = json!(patience.scoring);
+            }
         }
         body
     }
@@ -131,8 +245,11 @@ pub struct DoublePartner {
     pub row: RowDto,
     /// The ear's percentage for the pair, 0 to 100, when the searcher has one.
     pub fit: Option<f64>,
-    /// The searcher's own score for the pair, 0 to 100.
+    /// The searcher's own score for the pair, 0 to 100: how close the key, tempo and energy are. Not the pair score.
     pub score: f64,
+    /// The pair score the searcher's double bar shows, 0 to 100, when the searcher worked one out: a trained pair model and a pair
+    /// it can score.
+    pub pair_score: Option<f64>,
     /// Steps apart on the key wheel; the searcher sends it as a float.
     pub key_distance: Option<f64>,
     /// How far apart the tempos are, in percent.
@@ -147,6 +264,18 @@ pub struct Narrowing {
     pub playlists: u32,
     /// How many tracks fall inside them.
     pub tracks: u32,
+}
+
+/// What the searcher did about pair scores when it was asked for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scoring {
+    /// Whether the searcher has a trained pair model at all; without one there is no score to show.
+    pub model: bool,
+    /// How many it had or worked out.
+    pub scored: u32,
+    /// How many it did not get to in the time it was given: it finishes them on its own, so asking again later has them.
+    pub pending: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +293,8 @@ pub struct DoublePartners {
     pub missing: u32,
     /// Set when the partners come from a part of the library only, the part the searcher's narrowing names.
     pub narrowing: Option<Narrowing>,
+    /// Set when the searcher was asked for pair scores and answered what it did about them.
+    pub scoring: Option<Scoring>,
 }
 
 /// The best double-drop partners of a track, from the searcher.
@@ -195,7 +326,7 @@ async fn partners(
     let library = state.library()?;
     let settings = *state.double_settings.lock();
     let limit = limit.unwrap_or(settings.length).clamp(1, MAX_LIMIT);
-    blocking(kind.command(), move || find(&library, &address(), &track_id, limit, kind, settings.narrowed)).await
+    blocking(kind.command(), move || find(&library, &address(), &track_id, limit, kind, settings)).await
 }
 
 /// The ids of the best partners of `seed` for a player's list: the library's own, best first, as many as `settings` say.
@@ -207,7 +338,7 @@ pub fn partner_ids(library: &Library, seed: u32, kind: Kind, settings: Settings)
 }
 
 fn partner_ids_at(library: &Library, address: &str, seed: u32, kind: Kind, settings: Settings) -> Vec<u32> {
-    match find_within(library, address, &seed.to_string(), settings.length, kind, settings.narrowed, FOR_A_PLAYER) {
+    match find_within(library, address, &seed.to_string(), settings.length, kind, settings, FOR_A_PLAYER) {
         Ok(found) => found.partners.iter().filter_map(|partner| partner.row.id.parse().ok()).collect(),
         Err(error) => {
             tracing::warn!(seed, ?kind, error = %error.message, "the partner search could not answer a player");
@@ -234,10 +365,10 @@ fn address() -> String {
     std::env::var(ADDRESS_VARIABLE).ok().filter(|value| !value.trim().is_empty()).unwrap_or_else(|| ADDRESS.to_owned())
 }
 
-/// Asks the searcher at `address` for the best partners of `seed` and keeps the `limit` best that this library holds.
-/// `narrowed`: whether the searcher's narrowing of the library holds for the candidates.
-fn find(library: &Library, address: &str, seed: &str, limit: u32, kind: Kind, narrowed: bool) -> AppResult<DoublePartners> {
-    find_within(library, address, seed, limit, kind, narrowed, FOR_THE_MENU)
+/// Asks the searcher at `address` for the best partners of `seed` and keeps the `limit` best that this library holds, in the order
+/// `settings` say. `settings`: whether the searcher's narrowing holds for the candidates, what the best are picked and ordered by.
+fn find(library: &Library, address: &str, seed: &str, limit: u32, kind: Kind, settings: Settings) -> AppResult<DoublePartners> {
+    find_within(library, address, seed, limit, kind, settings, FOR_THE_MENU)
 }
 
 /// [`find`], waiting as long as `patience` says.
@@ -247,7 +378,7 @@ fn find_within(
     seed: &str,
     limit: u32,
     kind: Kind,
-    narrowed: bool,
+    settings: Settings,
     patience: Patience,
 ) -> AppResult<DoublePartners> {
     if library.row_of(seed).is_none() {
@@ -255,7 +386,7 @@ fn find_within(
     }
     // Asked for more than shown: a track the searcher names and this library lacks must not leave the list short.
     let asked = limit.saturating_mul(2).min(MAX_LIMIT);
-    let (status, body) = post_json(address, ROUTE, &kind.request(seed, asked, narrowed), patience)?;
+    let (status, body) = post_json(address, ROUTE, &kind.ask(seed, asked, limit, settings, patience), patience)?;
     let reply: Value = serde_json::from_slice(&body).map_err(|_| unreadable())?;
     if status != 200 {
         return Err(refusal(status, &reply));
@@ -269,8 +400,29 @@ fn find_within(
         ));
     }
     let mut found = partners_from_reply(library, seed, &reply);
+    // The picked ones first, and only then the order they are shown in: ordering the longer list would pull in tracks the pick left out.
     found.partners.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    if kind == Kind::Double {
+        sort_partners(&mut found.partners, settings.order);
+    }
     Ok(found)
+}
+
+/// Orders `partners` for showing, best first; those without the figure come last, in the order they had.
+fn sort_partners(partners: &mut [DoublePartner], order: Order) {
+    let figure = |partner: &DoublePartner| match order {
+        Order::Ear => partner.fit,
+        Order::Score => partner.pair_score,
+        Order::Picked => None,
+    };
+    if order != Order::Picked {
+        partners.sort_by(|a, b| match (figure(a), figure(b)) {
+            (Some(x), Some(y)) => y.total_cmp(&x),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+    }
 }
 
 /// The searcher's candidates as rows of `library`, in the order it ranked them.
@@ -291,6 +443,7 @@ fn partners_from_reply(library: &Library, seed: &str, reply: &Value) -> DoublePa
         partners.push(DoublePartner {
             row,
             fit: candidate.get("fit").and_then(Value::as_f64),
+            pair_score: candidate.get("pair_score").and_then(Value::as_f64),
             score: candidate.get("score").and_then(Value::as_f64).unwrap_or(0.0),
             key_distance: candidate.get("key_distance").and_then(Value::as_f64),
             bpm_diff_pct: candidate.get("bpm_diff_pct").and_then(Value::as_f64),
@@ -303,7 +456,15 @@ fn partners_from_reply(library: &Library, seed: &str, reply: &Value) -> DoublePa
         pro_pending: reply.get("pro_pending").and_then(Value::as_bool).unwrap_or(false),
         missing,
         narrowing: narrowing_of(reply),
+        scoring: scoring_of(reply),
     }
+}
+
+/// What the searcher says it did about the pair scores, when it was asked for them. A searcher from before the scores says nothing.
+fn scoring_of(reply: &Value) -> Option<Scoring> {
+    let scoring = reply.get("scoring").filter(|scoring| scoring.is_object())?;
+    let count = |name: &str| scoring.get(name).and_then(Value::as_u64).map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    Some(Scoring { model: scoring.get("model").and_then(Value::as_bool).unwrap_or(false), scored: count("scored"), pending: count("pending") })
 }
 
 /// The part of the library the searcher drew the partners from, when its reply says it drew them from a part. A searcher from
@@ -469,12 +630,16 @@ mod tests {
         })
         .to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 2, Kind::Double, true).unwrap();
+        let found = find(&library(), &address, "10", 2, Kind::Double, Settings::new(10, true)).unwrap();
         let request = request.join().unwrap();
 
         assert!(request.starts_with("POST /suggest/partners HTTP/1.0\r\n"), "{request}");
         let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(sent, json!({ "seed_id": "10", "limit": 4 }), "asked for more than shown, so a gap does not shorten the list");
+        assert_eq!(
+            sent,
+            json!({ "seed_id": "10", "limit": 4, "with_score": true, "score_top": 2, "score_budget": 35.0 }),
+            "asked for more than shown, so a gap does not shorten the list, and only the shown ones get the score column"
+        );
 
         assert_eq!(found.seed, "10");
         let titles: Vec<&str> = found.partners.iter().map(|p| p.row.title.as_str()).collect();
@@ -510,7 +675,7 @@ mod tests {
         })
         .to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 10, Kind::Double, true).unwrap();
+        let found = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap();
         request.join().unwrap();
 
         assert_eq!(found.partners.len(), 2);
@@ -528,7 +693,7 @@ mod tests {
     fn what_the_searcher_says_is_there_to_offer_is_passed_on() {
         let body = json!({ "candidates": [], "issue": "the seed has no key or BPM" }).to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 10, Kind::Double, true).unwrap();
+        let found = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap();
         request.join().unwrap();
         assert!(found.partners.is_empty());
         assert_eq!(found.issue.as_deref(), Some("the seed has no key or BPM"));
@@ -538,7 +703,7 @@ mod tests {
     fn a_searcher_that_is_not_running_is_said_plainly() {
         // A port that was free a moment ago and has nobody on it now.
         let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let error = find(&library(), &address, "10", 10, Kind::Double, true).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("not running") && error.message.contains(&address), "{}", error.message);
     }
@@ -547,7 +712,7 @@ mod tests {
     fn a_refusal_carries_the_searchers_own_reason() {
         let body = json!({ "detail": "the seed is not in the loaded library" }).to_string();
         let (address, request) = searcher(http("404 Not Found", &body));
-        let error = find(&library(), &address, "10", 10, Kind::Double, true).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap_err();
         request.join().unwrap();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("the seed is not in the loaded library"), "{}", error.message);
@@ -556,7 +721,7 @@ mod tests {
     #[test]
     fn a_searcher_without_the_route_is_told_apart_from_a_track_it_does_not_know() {
         let (address, request) = searcher(http("404 Not Found", &json!({ "detail": "Not Found" }).to_string()));
-        let error = find(&library(), &address, "10", 10, Kind::Double, true).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap_err();
         request.join().unwrap();
         assert!(error.message.contains("cannot look for partners yet"), "{}", error.message);
     }
@@ -564,7 +729,7 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_json_is_unreadable_not_a_crash() {
         let (address, request) = searcher(http("200 OK", "<html>not what was asked</html>"));
-        let error = find(&library(), &address, "10", 10, Kind::Double, true).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap_err();
         request.join().unwrap();
         assert_eq!(error.kind, ErrorKind::Malformed);
     }
@@ -572,7 +737,7 @@ mod tests {
     #[test]
     fn a_track_the_library_does_not_hold_is_refused_before_anything_is_asked() {
         // No searcher at this address: had it been asked, the error would say it is not running.
-        let error = find(&library(), "127.0.0.1:1", "12345", 10, Kind::Double, true).unwrap_err();
+        let error = find(&library(), "127.0.0.1:1", "12345", 10, Kind::Double, Settings::default()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("not in the library"), "{}", error.message);
     }
@@ -614,7 +779,7 @@ mod tests {
         })
         .to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 2, Kind::Transition, true).unwrap();
+        let found = find(&library(), &address, "10", 2, Kind::Transition, Settings::new(10, true)).unwrap();
         let request = request.join().unwrap();
 
         assert!(request.starts_with("POST /suggest/partners HTTP/1.0\r\n"), "{request}");
@@ -639,14 +804,14 @@ mod tests {
         // One from before the transition mode: it takes the request and answers in its default mode.
         let body = json!({ "mode": "double", "candidates": [{ "id": "20", "fit": 70.0 }] }).to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let error = find(&library(), &address, "10", 10, Kind::Transition, true).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Transition, Settings::new(10, true)).unwrap_err();
         request.join().unwrap();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("cannot look for transitions yet"), "{}", error.message);
 
         // One that does not say which mode it answered in is no better.
         let (address, request) = searcher(http("200 OK", &json!({ "candidates": [{ "id": "20" }] }).to_string()));
-        let error = find(&library(), &address, "10", 10, Kind::Transition, true).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Transition, Settings::new(10, true)).unwrap_err();
         request.join().unwrap();
         assert!(error.message.contains("cannot look for transitions yet"), "{}", error.message);
     }
@@ -687,7 +852,7 @@ mod tests {
         let chunked = format!("{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n", first.len(), second.len());
         let reply = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunked}").into_bytes();
         let (address, request) = searcher(reply);
-        let found = find(&library(), &address, "10", 10, Kind::Double, true).unwrap();
+        let found = find(&library(), &address, "10", 10, Kind::Double, Settings::new(10, true)).unwrap();
         request.join().unwrap();
         assert_eq!(found.partners.len(), 1);
         assert_eq!(found.partners[0].fit, Some(70.0));
@@ -695,8 +860,8 @@ mod tests {
 
     #[test]
     fn the_settings_start_at_ten_and_the_whole_narrowing_and_are_kept_in_range() {
-        assert_eq!(Settings::default(), Settings { length: 10, narrowed: true });
-        assert_eq!(Settings::new(25, false), Settings { length: 25, narrowed: false });
+        assert_eq!(Settings::default(), Settings { length: 10, narrowed: true, pick: Pick::Ear, order: Order::Ear, score: true });
+        assert_eq!(Settings::new(25, false), Settings { length: 25, narrowed: false, pick: Pick::Ear, order: Order::Ear, score: true });
         assert_eq!(Settings::new(0, true).length, 1, "none is not a list: the shortest one");
         assert_eq!(Settings::new(500, true).length, MAX_LIMIT, "more than the searcher answers with is what it answers with");
     }
@@ -720,10 +885,10 @@ mod tests {
     fn a_list_asked_without_the_narrowing_says_so_to_the_searcher() {
         let body = json!({ "mode": "double", "candidates": [{ "id": "20" }], "scope": null }).to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 3, Kind::Double, false).unwrap();
+        let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, false)).unwrap();
         let request = request.join().unwrap();
         let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(sent, json!({ "seed_id": "10", "limit": 6, "use_scope": false }));
+        assert_eq!(sent, json!({ "seed_id": "10", "limit": 6, "use_scope": false, "with_score": true, "score_top": 3, "score_budget": 35.0 }));
         assert_eq!(found.narrowing, None);
 
         // And a player is given the same: its list is made from the part of the library the user chose, or all of it.
@@ -740,7 +905,7 @@ mod tests {
         })
         .to_string();
         let (address, request) = searcher(http("200 OK", &narrowed));
-        let found = find(&library(), &address, "10", 3, Kind::Double, true).unwrap();
+        let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true)).unwrap();
         request.join().unwrap();
         assert_eq!(found.narrowing, Some(Narrowing { playlists: 6, tracks: 3455 }));
         assert_eq!(found.partners.len(), 1);
@@ -748,7 +913,7 @@ mod tests {
         // Nothing inside it is still a narrowing, and says how big it was.
         let empty = json!({ "candidates": [], "scope": { "paths": 1, "tracks": 0 } }).to_string();
         let (address, request) = searcher(http("200 OK", &empty));
-        let found = find(&library(), &address, "10", 3, Kind::Double, true).unwrap();
+        let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true)).unwrap();
         request.join().unwrap();
         assert!(found.partners.is_empty());
         assert_eq!(found.narrowing, Some(Narrowing { playlists: 1, tracks: 0 }));
@@ -756,9 +921,131 @@ mod tests {
         // A searcher from before the narrowing, or one that drew from everything, says nothing or null.
         for reply in [json!({ "candidates": [] }), json!({ "candidates": [], "scope": null }), json!({ "candidates": [], "scope": "no" })] {
             let (address, request) = searcher(http("200 OK", &reply.to_string()));
-            let found = find(&library(), &address, "10", 3, Kind::Double, true).unwrap();
+            let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true)).unwrap();
             request.join().unwrap();
             assert_eq!(found.narrowing, None, "{reply}");
         }
+    }
+    #[test]
+    fn what_the_lists_are_picked_and_ordered_by_is_read_from_the_words_preferences_keep() {
+        assert_eq!(
+            ["ear", "score", "random", "best", ""].map(Pick::parse),
+            [Pick::Ear, Pick::Score, Pick::Random, Pick::Ear, Pick::Ear],
+            "anything else is the ear's percentage"
+        );
+        assert_eq!(["ear", "score", "picked", "x"].map(Order::parse), [Order::Ear, Order::Score, Order::Picked, Order::Ear]);
+        let chosen = Settings::new(25, true).choosing(Pick::Random, Order::Score, false);
+        assert_eq!((chosen.length, chosen.narrowed, chosen.pick, chosen.order, chosen.score), (25, true, Pick::Random, Order::Score, false));
+    }
+
+    #[test]
+    fn a_double_asks_for_the_pick_and_the_pair_scores_only_when_they_are_wanted() {
+        let plain = Settings::new(10, true).choosing(Pick::Ear, Order::Ear, false);
+        assert_eq!(Kind::Double.ask("10", 8, 4, plain, FOR_THE_MENU), json!({ "seed_id": "10", "limit": 8 }), "no pick, no column: the request it always was");
+        // The column is on unless the user turned it off, and only the shown ones get a score.
+        let column = Settings::new(10, true);
+        assert_eq!(
+            Kind::Double.ask("10", 8, 4, column, FOR_THE_MENU),
+            json!({ "seed_id": "10", "limit": 8, "with_score": true, "score_top": 4, "score_budget": 35.0 })
+        );
+        assert_eq!(Kind::Double.ask("10", 8, 4, column, FOR_A_PLAYER), json!({ "seed_id": "10", "limit": 8 }), "a player's list has no column to fill");
+        // Picking by the score needs the scores wherever the list is for, but a player gives the searcher little time for them.
+        let by_score = plain.choosing(Pick::Score, Order::Ear, false);
+        assert_eq!(
+            Kind::Double.ask("10", 8, 4, by_score, FOR_A_PLAYER),
+            json!({ "seed_id": "10", "limit": 8, "pick": "score", "shortlist": 60, "with_score": true, "score_top": 4, "score_budget": 3.0 })
+        );
+        // Long lists are picked from more: three times the length shown.
+        assert_eq!(
+            Kind::Double.ask("10", 50, 25, by_score, FOR_THE_MENU)["shortlist"],
+            json!(75),
+            "three times what is shown, not what is asked for"
+        );
+        let ordered = plain.choosing(Pick::Random, Order::Score, false);
+        assert_eq!(
+            Kind::Double.ask("10", 8, 4, ordered, FOR_THE_MENU),
+            json!({ "seed_id": "10", "limit": 8, "pick": "random", "with_score": true, "score_top": 4, "score_budget": 35.0 }),
+            "a list ordered by the score needs them too"
+        );
+        let wide = Settings::new(10, false).choosing(Pick::Ear, Order::Ear, false);
+        assert_eq!(Kind::Double.ask("10", 8, 4, wide, FOR_THE_MENU), json!({ "seed_id": "10", "limit": 8, "use_scope": false }));
+        // A transition is asked as it always was, whatever was chosen: it has no ear's percentage and no pair score.
+        assert_eq!(
+            Kind::Transition.ask("10", 8, 4, by_score, FOR_THE_MENU),
+            json!({ "seed_id": "10", "limit": 8, "mode": "transition", "sort": "db" })
+        );
+    }
+
+    #[test]
+    fn a_list_is_ordered_after_it_is_cut_to_what_the_searcher_picked() {
+        let body = json!({ "mode": "double", "candidates": [
+            { "id": "20", "fit": 10.0, "pair_score": 90.0 },
+            { "id": "30", "fit": 50.0, "pair_score": 10.0 },
+            { "id": "40", "fit": 99.0, "pair_score": 99.0 },
+        ] })
+        .to_string();
+        for (order, wanted) in [(Order::Picked, ["First", "Second"]), (Order::Ear, ["Second", "First"]), (Order::Score, ["First", "Second"])] {
+            let (address, request) = searcher(http("200 OK", &body));
+            let settings = Settings::new(10, true).choosing(Pick::Ear, order, true);
+            let found = find(&library(), &address, "10", 2, Kind::Double, settings).unwrap();
+            request.join().unwrap();
+            let titles: Vec<&str> = found.partners.iter().map(|p| p.row.title.as_str()).collect();
+            assert_eq!(titles, wanted, "{order:?}: the track the pick left out, though best by both figures, does not come back in");
+        }
+    }
+
+    #[test]
+    fn the_ones_without_the_figure_come_last_in_the_order_the_searcher_gave() {
+        let body = json!({ "candidates": [
+            { "id": "20", "pair_score": 10.0 },
+            { "id": "30", "fit": 40.0 },
+            { "id": "40", "pair_score": 20.0 },
+        ] })
+        .to_string();
+        for (order, wanted) in [(Order::Ear, ["Second", "First", "Third"]), (Order::Score, ["Third", "First", "Second"])] {
+            let (address, request) = searcher(http("200 OK", &body));
+            let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true).choosing(Pick::Ear, order, true)).unwrap();
+            request.join().unwrap();
+            let titles: Vec<&str> = found.partners.iter().map(|p| p.row.title.as_str()).collect();
+            assert_eq!(titles, wanted, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_transition_list_keeps_the_searchers_order_whatever_the_doubles_are_ordered_by() {
+        let body = json!({ "mode": "transition", "candidates": [{ "id": "20", "fit": 1.0 }, { "id": "30", "fit": 90.0 }] }).to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let found = find(&library(), &address, "10", 2, Kind::Transition, Settings::new(10, true).choosing(Pick::Score, Order::Ear, true)).unwrap();
+        request.join().unwrap();
+        let titles: Vec<&str> = found.partners.iter().map(|p| p.row.title.as_str()).collect();
+        assert_eq!(titles, ["First", "Second"]);
+    }
+
+    #[test]
+    fn the_pair_score_and_what_the_searcher_did_about_it_are_passed_on() {
+        let body = json!({
+            "candidates": [{ "id": "20", "pair_score": 63.4 }, { "id": "30", "pair_score": null }, { "id": "40" }],
+            "scoring": { "model": true, "wanted": 3, "scored": 1, "pending": 2, "unscorable": 0, "pick": "fit" },
+        })
+        .to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true).choosing(Pick::Ear, Order::Picked, true)).unwrap();
+        request.join().unwrap();
+        let scores: Vec<Option<f64>> = found.partners.iter().map(|p| p.pair_score).collect();
+        assert_eq!(scores, [Some(63.4), None, None], "a null or a missing score is none");
+        assert_eq!(found.scoring, Some(Scoring { model: true, scored: 1, pending: 2 }));
+
+        // A searcher from before the pair scores says nothing, or something that is not a summary.
+        for reply in [json!({ "candidates": [] }), json!({ "candidates": [], "scoring": null }), json!({ "candidates": [], "scoring": "no" })] {
+            let (address, request) = searcher(http("200 OK", &reply.to_string()));
+            let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true)).unwrap();
+            request.join().unwrap();
+            assert_eq!(found.scoring, None);
+        }
+        // A summary without a trained model says so.
+        let (address, request) = searcher(http("200 OK", &json!({ "candidates": [], "scoring": { "model": false } }).to_string()));
+        let found = find(&library(), &address, "10", 3, Kind::Double, Settings::new(10, true)).unwrap();
+        request.join().unwrap();
+        assert_eq!(found.scoring, Some(Scoring { model: false, scored: 0, pending: 0 }));
     }
 }

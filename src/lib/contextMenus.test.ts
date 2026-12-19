@@ -158,6 +158,49 @@ describe("Calculate 10 Best Double Possibilities", () => {
     expect(entriesOf(some).map((e) => e.detail)).toEqual(["80%", "\u2013"]);
   });
 
+  it("heads a list that has columns, and gives each row the pair score before the ear's percentage", () => {
+    const partners = [
+      { ...partner("7", 87.4), pairScore: 63.2 },
+      { ...partner("9", null), pairScore: null },
+    ];
+    const rows = doubleRows({ status: "list", partners, columns: { picked: "Best by ear %", score: true, sortedBy: "ear" } });
+    expect(entriesOf(rows).map((e) => [e.label, e.action, e.figures, e.detail])).toEqual([
+      ["Best by ear %", null, ["Score"], "Ear \u25be"],
+      ["Artist 7 \u2013 Title 7", "doublePick:7", ["63%"], "87%"],
+      ["Artist 9 \u2013 Title 9", "doublePick:9", ["\u2013"], "\u2013"],
+    ]);
+    // The mark follows the order: the score's column carries it when the list is ordered by it, and none when it is as picked.
+    const byScore = doubleRows({ status: "list", partners, columns: { picked: "Best by score", score: true, sortedBy: "score" } });
+    expect(entriesOf(byScore)[0]).toMatchObject({ figures: ["Score \u25be"], detail: "Ear" });
+    const asPicked = doubleRows({ status: "list", partners, columns: { picked: "Random pick", score: true, sortedBy: null } });
+    expect(entriesOf(asPicked)[0]).toMatchObject({ label: "Random pick", figures: ["Score"], detail: "Ear" });
+  });
+
+  it("has no score column when the pair score has none, but still heads the ear's percentage", () => {
+    const rows = doubleRows({
+      status: "list", partners: [partner("7", 80), partner("9", null)], columns: { picked: "Best by ear %", score: false, sortedBy: "ear" },
+    });
+    expect(entriesOf(rows).map((e) => [e.figures, e.detail])).toEqual([[undefined, "Ear \u25be"], [undefined, "80%"], [undefined, "\u2013"]]);
+  });
+
+  it("keeps the key and tempo for a list with no percentage and no score, and says so in the header", () => {
+    const rows = doubleRows({
+      status: "list", partners: [partner("7", null), partner("9", null)], columns: { picked: "Best by ear %", score: false, sortedBy: "ear" },
+    });
+    expect(entriesOf(rows).map((e) => e.detail)).toEqual(["Key \u00b7 BPM", "5A \u00b7 174", "5A \u00b7 174"]);
+    // With a score column the rows must stay as wide as one another, so a missing percentage is a dash.
+    const scored = doubleRows({
+      status: "list", partners: [{ ...partner("7", null), pairScore: 12 }], columns: { picked: "Best by ear %", score: true, sortedBy: null },
+    });
+    expect(entriesOf(scored).map((e) => e.detail)).toEqual(["Ear", "\u2013"]);
+  });
+
+  it("puts no header over a list with nothing in it", () => {
+    expect(doubleRows({ status: "list", partners: [], columns: { picked: "Best by ear %", score: true, sortedBy: "ear" } })).toEqual([
+      { label: "No partner found", action: null },
+    ]);
+  });
+
   it("says so when nothing fits, and what else the answer says under the list", () => {
     expect(doubleRows({ status: "list", partners: [] })).toEqual([{ label: "No partner found", action: null }]);
     // Nothing found says so first, and the reason follows it.

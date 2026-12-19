@@ -96,6 +96,23 @@ describe("the rows of such a submenu", () => {
     expect(document.body.querySelector('[role="menu"][aria-label="Calculate"]')?.hasAttribute("data-list")).toBe(true);
   });
 
+  it("draws the figures of a row as columns before the one at its end, and marks a list with only figures as one", () => {
+    show([calculate([
+      { label: "Best by ear %", action: null, figures: ["Score"], detail: "Ear \u25be" },
+      { label: "Artist \u2013 Title", action: "pick:7", figures: ["63%"], detail: "87%", keepOpen: true },
+    ])]);
+    click("Calculate");
+    const cells = [...button("Artist").querySelectorAll("span")].map((span) => span.textContent);
+    expect(cells).toEqual(["Artist \u2013 Title", "63%", "87%"]);
+    expect(button("Best by ear").disabled).toBe(true);
+    expect([...button("Best by ear").querySelectorAll("span")].map((span) => span.textContent)).toEqual(["Best by ear %", "Score", "Ear \u25be"]);
+    expect(document.body.querySelector('[role="menu"][aria-label="Calculate"]')?.hasAttribute("data-list")).toBe(true);
+    // Only figures, no detail: still a list of figures.
+    show([calculate([{ label: "Only", action: "pick:7", figures: ["5%"] }])]);
+    click("Calculate");
+    expect(document.body.querySelector('[role="menu"][aria-label="Calculate"]')?.hasAttribute("data-list")).toBe(true);
+  });
+
   it("stays open after a row that asks for the next step, and closes after one that finishes", () => {
     show([calculate([
       { label: "First", action: "pick:7", detail: "90%", keepOpen: true },

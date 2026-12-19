@@ -217,18 +217,47 @@ export interface NextResult {
   items: NextItem[];
 }
 
+/** What the best partners of a double are picked by: the ear's percentage, the pair score of the searcher's double bar, or any that fit. */
+export type PartnerPick = "ear" | "score" | "random";
+
+/** What a list of doubles is ordered by when it is shown, after the best were picked. */
+export type PartnerOrder = "ear" | "score" | "picked";
+
+/** What Preferences choose for the lists of doubles besides their length: how they are picked, how they are ordered, and the Score column. */
+export interface PartnerChoice {
+  pick: PartnerPick;
+  order: PartnerOrder;
+  /** Whether the track menu shows the pair score as a column. The score is shown anyway where the list is picked or ordered by it. */
+  score: boolean;
+}
+
 /** One track the double-drop searcher names for a seed, as this library holds it. */
 export interface DoublePartner {
   /** The row the table draws, so a deck can load the track without asking for it again. */
   row: RowDto;
   /** The ear's percentage for the pair, 0 to 100, when the searcher has one. */
   fit: number | null;
-  /** The searcher's own score for the pair, 0 to 100. */
+  /** The searcher's own score for the pair, 0 to 100: how close the key, tempo and energy are. Not the pair score. */
   score: number;
+  /**
+   * The pair score the searcher's double bar shows, 0 to 100: how likely the software thinks the two would be called a double.
+   * `null` where it did not work one out: not asked for, no trained pair model, or a pair it cannot score.
+   */
+  pairScore: number | null;
   /** Steps apart on the key wheel. */
   keyDistance: number | null;
   /** How far apart the tempos are, in percent. */
   bpmDiffPct: number | null;
+}
+
+/** What the searcher did about pair scores when it was asked for them. */
+export interface PartnerScoring {
+  /** Whether it has a trained pair model at all; without one there is no score to show or pick by. */
+  model: boolean;
+  /** How many it had or worked out. */
+  scored: number;
+  /** How many it has not got to in the time it was given: it finishes them on its own, so asking again later has them. */
+  pending: number;
 }
 
 /** The best double-drop partners of a track (Calculate 10 Best Double Possibilities), or the best tracks to follow it (Calculate 10 Best Transition Possibilities). */
@@ -247,6 +276,8 @@ export interface DoublePartners {
    * Possibilities); how many of them, and of their tracks. `null` when the whole library was in play.
    */
   narrowing: { playlists: number; tracks: number } | null;
+  /** Set when pair scores were asked for: what the searcher did about them. `null` when they were not (or it is too old to say). */
+  scoring: PartnerScoring | null;
 }
 
 /** The order a folder of playlists is kept in (Order by on a folder): by name, or by the day each list was made. */
@@ -720,10 +751,11 @@ export interface Backend {
   setNewestFirstPlaylists(playlists: readonly string[]): Promise<void>;
 
   /**
-   * How long the lists of Double and Transition Possibilities are, and whether they keep to the searcher's narrowing.
+   * How long the lists of Double and Transition Possibilities are, whether they keep to the searcher's narrowing, and (for the doubles)
+   * what the best are picked and ordered by and whether the menu shows the score. A window that does not say leaves those as they were.
    * The window sends its preferences at start and whenever they change: the rows over LINK are made in the backend.
    */
-  setDoubleSettings(length: number, narrowed: boolean): Promise<void>;
+  setDoubleSettings(length: number, narrowed: boolean, choice?: PartnerChoice): Promise<void>;
 
   /**
    * The folders of playlists kept in an order, by folder id (`root` for the Playlists heading), and the language their

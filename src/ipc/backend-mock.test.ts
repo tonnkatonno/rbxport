@@ -210,6 +210,43 @@ describe("mock edits", () => {
     expect(other.narrowing).toBeNull();
   });
 
+  it("picks and orders the doubles as the settings say, with a pair score where one is wanted", async () => {
+    const backend = createMockBackend({ trackCount: 80 });
+    const seed = "100000";
+    const figures = async () => {
+      const found = await backend.doublePartners(seed, 12);
+      return { fit: found.partners.map((p) => p.fit), pair: found.partners.map((p) => p.pairScore), scoring: found.scoring, ids: found.partners.map((p) => p.row.id) };
+    };
+    // The column is on by default: scores come with the list, ordered by the ear's percentage.
+    await backend.setDoubleSettings(12, true, { pick: "ear", order: "ear", score: true });
+    const ear = await figures();
+    expect(ear.pair.every((value) => value !== null)).toBe(true);
+    expect(ear.scoring).toEqual({ model: true, scored: 12, pending: 0 });
+    expect(ear.fit).toEqual([...ear.fit].sort((a, b) => (b ?? 0) - (a ?? 0)));
+    // Ordered by the score: the pair scores run down.
+    await backend.setDoubleSettings(12, true, { pick: "ear", order: "score", score: true });
+    const byScore = await figures();
+    expect(byScore.pair).toEqual([...byScore.pair].sort((a, b) => (b ?? 0) - (a ?? 0)));
+    expect([...byScore.ids].sort()).toEqual([...ear.ids].sort());
+    // Picked by the score: other tracks than the ear's best come in.
+    await backend.setDoubleSettings(12, true, { pick: "score", order: "score", score: false });
+    const picked = await figures();
+    expect([...picked.ids].sort()).not.toEqual([...ear.ids].sort());
+    expect(picked.scoring).not.toBeNull();
+    // No column and nothing picked or ordered by the score: nobody asks for scores.
+    await backend.setDoubleSettings(12, true, { pick: "random", order: "picked", score: false });
+    const random = await figures();
+    expect(random.pair.every((value) => value === null)).toBe(true);
+    expect(random.scoring).toBeNull();
+    // The transitions have no score at all, whatever was chosen.
+    const transitions = await backend.transitionPartners(seed, 5);
+    expect(transitions.partners.every((p) => p.pairScore === null)).toBe(true);
+    expect(transitions.scoring).toBeNull();
+    // A window that sends only the length and the narrowing leaves the rest as it was.
+    await backend.setDoubleSettings(6, true);
+    expect((await backend.doublePartners(seed)).partners).toHaveLength(6);
+  });
+
   it("bumps the generation on every edit, as a real write does", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     const first = await backend.edits.createPlaylist("A", TREE_ROOT);

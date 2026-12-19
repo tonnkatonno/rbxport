@@ -24,10 +24,10 @@ const row = (id: string, title: string, artist: string): RowDto => ({
   rating: 0, analysed: 1, dateAdded: "", releaseDate: "", hotCues: [], artworkHue: 0, hasArtwork: false,
 });
 const partner = (id: string, fit: number | null): DoublePartner => ({
-  row: row(id, `Title ${id}`, `Artist ${id}`), fit, score: 91.2, keyDistance: 1, bpmDiffPct: 0.57,
+  row: row(id, `Title ${id}`, `Artist ${id}`), fit, score: 91.2, pairScore: null, keyDistance: 1, bpmDiffPct: 0.57,
 });
 const answer = (over: Partial<DoublePartners> = {}): DoublePartners => ({
-  seed: "10", partners: [partner("20", 87.4), partner("30", null)], issue: null, proPending: false, missing: 0, narrowing: null, ...over,
+  seed: "10", partners: [partner("20", 87.4), partner("30", null)], issue: null, proPending: false, missing: 0, narrowing: null, scoring: null, ...over,
 });
 
 function Probe(props: DoubleDeps) {
@@ -256,6 +256,7 @@ describe("Calculate 10 Best Double Possibilities", () => {
     expect(latest.menu).toEqual({
       status: "list",
       partners: [],
+      columns: { picked: "Best by ear %", score: false, sortedBy: "ear" },
       narrowing: "Narrowed to 2 playlists / folders (40 tracks)",
       note: "nothing in the narrowing fits",
     });
@@ -266,13 +267,94 @@ describe("Calculate 10 Best Double Possibilities", () => {
     render(deps());
     act(() => latest.start("10"));
     await settle();
-    expect(latest.menu).toEqual({ status: "list", partners: [], note: "the seed has no key or BPM" });
+    expect(latest.menu).toEqual({
+      status: "list",
+      partners: [],
+      columns: { picked: "Best by ear %", score: false, sortedBy: "ear" },
+      note: "the seed has no key or BPM",
+    });
 
     act(() => latest.reset());
     doublePartners.mockResolvedValueOnce(answer({ missing: 2, proPending: true }));
     act(() => latest.start("10"));
     await settle();
     expect(latest.menu.status === "list" && latest.menu.note).toBe("2 more not in this library · the order may still improve");
+  });
+});
+
+describe("the figures of a list of doubles", () => {
+  const scored = (over: Partial<DoublePartners> = {}): DoublePartners =>
+    answer({
+      partners: [{ ...partner("20", 87.4), pairScore: 63.2 }, { ...partner("30", 40), pairScore: null }],
+      scoring: { model: true, scored: 1, pending: 0 },
+      ...over,
+    });
+  const columns = (menu: DoubleState["menu"]) => (menu.status === "list" ? menu.columns : undefined);
+
+  it("gives the pair score a column when the searcher worked scores out, and heads the list by what it was picked by", async () => {
+    doublePartners.mockResolvedValue(scored());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(columns(latest.menu)).toEqual({ picked: "Best by ear %", score: true, sortedBy: "ear" });
+    expect(latest.menu.status === "list" && latest.menu.partners.map((p) => p.pairScore)).toEqual([63.2, null]);
+  });
+
+  it("marks the figure the list is ordered by, and none when it is as picked", async () => {
+    doublePartners.mockResolvedValue(scored());
+    for (const [orderedBy, sortedBy] of [["ear", "ear"], ["score", "score"], ["picked", null]] as const) {
+      render(deps({ orderedBy }));
+      act(() => latest.reset());
+      act(() => latest.start("10"));
+      await settle();
+      expect(columns(latest.menu)?.sortedBy).toBe(sortedBy);
+    }
+  });
+
+  it("says what the list was picked by, and that a pick by score without a model was made by the ear", async () => {
+    doublePartners.mockResolvedValue(scored());
+    for (const [pickedBy, picked] of [["ear", "Best by ear %"], ["score", "Best by score"], ["random", "Random pick"]] as const) {
+      render(deps({ pickedBy }));
+      act(() => latest.reset());
+      act(() => latest.start("10"));
+      await settle();
+      expect(columns(latest.menu)?.picked).toBe(picked);
+    }
+    // No trained model: no score to pick by, no column, and an order by the score has no figure to mark.
+    doublePartners.mockResolvedValue(scored({ scoring: { model: false, scored: 0, pending: 0 } }));
+    render(deps({ pickedBy: "score", orderedBy: "score" }));
+    act(() => latest.reset());
+    act(() => latest.start("10"));
+    await settle();
+    expect(columns(latest.menu)).toEqual({ picked: "Best by ear %", score: false, sortedBy: null });
+    expect(latest.menu.status === "list" && latest.menu.note).toBe("No pair-score model trained yet, so there is no score");
+  });
+
+  it("has no score column where the searcher was not asked for scores, or is too old to send them", async () => {
+    doublePartners.mockResolvedValue(answer({ scoring: null }));
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(columns(latest.menu)?.score).toBe(false);
+  });
+
+  it("says how many scores are still being worked out, since the searcher finishes them on its own", async () => {
+    doublePartners.mockResolvedValue(scored({ scoring: { model: true, scored: 20, pending: 5 } }));
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.note).toBe("5 scores still being worked out: open the list again in a minute");
+  });
+
+  it("names the searcher's own closeness figure apart from the score in the hover text", async () => {
+    doublePartners.mockResolvedValue(scored());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    const tips = latest.menu.status === "list" ? latest.menu.partners.map((p) => p.tip) : [];
+    expect(tips[0]).toContain("ear 87% \u00b7 score 63% \u00b7 closeness 91");
+    expect(tips[1]).toContain("ear 40% \u00b7 closeness 91");
+    expect(tips[1]).not.toContain("score");
   });
 });
 
@@ -290,8 +372,10 @@ describe("Calculate 10 Best Transition Possibilities", () => {
     expect(latest.menu.status).toBe("list");
     if (latest.menu.status !== "list") return;
     expect(latest.menu.partners.map((p) => [p.id, p.fit, p.facts])).toEqual([["20", null, "5A \u00b7 174"], ["30", null, "5A \u00b7 174"]]);
-    expect(latest.menu.partners[0]?.tip).toContain("score 91");
+    expect(latest.menu.partners[0]?.tip).toContain("closeness 91");
     expect(latest.menu.partners[0]?.tip).not.toContain("ear");
+    // A transition has no figures to head, so no header.
+    expect("columns" in latest.menu).toBe(false);
   });
 
   it("does not complain that a transition has no ear percentage", async () => {

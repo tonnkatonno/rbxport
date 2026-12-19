@@ -82,6 +82,24 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ djSystem: { partnersNarrowed: false } }).djSystem.partnersNarrowed).toBe(false);
     expect(sanitisePreferences({ djSystem: { partnersNarrowed: "no" } }).djSystem.partnersNarrowed).toBe(true);
   });
+  it("picks the best doubles by the ear, orders them by the ear and shows the score, and takes only the known choices", () => {
+    expect(DEFAULT_PREFERENCES.djSystem).toMatchObject({ partnerPick: "ear", partnerOrder: "ear", partnerScoreColumn: true });
+    expect(sanitisePreferences({ djSystem: {} }).djSystem).toMatchObject({ partnerPick: "ear", partnerOrder: "ear", partnerScoreColumn: true });
+    for (const kept of ["ear", "score", "random"]) {
+      expect(sanitisePreferences({ djSystem: { partnerPick: kept } }).djSystem.partnerPick).toBe(kept);
+    }
+    for (const kept of ["ear", "score", "picked"]) {
+      expect(sanitisePreferences({ djSystem: { partnerOrder: kept } }).djSystem.partnerOrder).toBe(kept);
+    }
+    // "random" is a way to pick, not to order; "picked" the other way round.
+    expect(sanitisePreferences({ djSystem: { partnerOrder: "random" } }).djSystem.partnerOrder).toBe("ear");
+    expect(sanitisePreferences({ djSystem: { partnerPick: "picked" } }).djSystem.partnerPick).toBe("ear");
+    for (const dropped of [3, null, "Score", ["score"]]) {
+      expect(sanitisePreferences({ djSystem: { partnerPick: dropped, partnerOrder: dropped } }).djSystem).toMatchObject({ partnerPick: "ear", partnerOrder: "ear" });
+    }
+    expect(sanitisePreferences({ djSystem: { partnerScoreColumn: false } }).djSystem.partnerScoreColumn).toBe(false);
+    expect(sanitisePreferences({ djSystem: { partnerScoreColumn: "no" } }).djSystem.partnerScoreColumn).toBe(true);
+  });
   it("keeps no folder in an order unless one was chosen, and keeps only a folder with one of the four orders", () => {
     expect(DEFAULT_PREFERENCES.djSystem.folderOrders).toEqual({});
     expect(sanitisePreferences({ djSystem: {} }).djSystem.folderOrders).toEqual({});

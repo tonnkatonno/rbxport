@@ -19,7 +19,7 @@ import type {
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
   DeckId, FolderOrder, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
-  StemsProgress, StemsReport, StickStems, TagChoice, TaggedTracks,
+  StemsProgress, StemsReport, StickStems, TagChoice, TaggedTracks, DoublePartner, DoublePartners, PartnerChoice,
 } from "./types";
 import { TREE_ROOT } from "./types";
 import { applyEditFrom, validateEdit, isDynamicFrom, tempoX100, type EditableBeat } from "@/lib/gridEdit";
@@ -582,9 +582,36 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   let folderOrders: Readonly<Record<string, FolderOrder>> = {};
   let orderLanguage: string | undefined;
   // How long the lists of Double and Transition Possibilities are, and whether they keep to a narrowing.
-  let doubleSettings = { length: 10, narrowed: true };
+  let doubleSettings: { length: number; narrowed: boolean } & PartnerChoice = { length: 10, narrowed: true, pick: "ear", order: "ear", score: true };
   // A browser has no searcher, so no narrowing of its own: the preview pretends one, to show the note the lists carry.
   const mockNarrowing = () => (doubleSettings.narrowed ? { playlists: 6, tracks: 3455 } : null);
+  // The doubles of the preview: ten or so of its own tracks, picked and ordered as the settings say, with a pair score where one is
+  // wanted (the column, or a pick or an order by it), as the searcher has it.
+  const mockDoubles = (trackId: string, limit: number | undefined): DoublePartners => {
+    const { pick, order, score } = doubleSettings;
+    const scored = pick === "score" || order === "score" || score;
+    const found = all
+      .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
+      .map((row, index): DoublePartner => ({
+        row,
+        fit: Math.max(40, 92 - index * 4),
+        score: Math.max(50, 96 - index * 3),
+        pairScore: scored ? Math.round((5 + ((index * 37) % 997) / 11) * 10) / 10 : null,
+        keyDistance: index % 3 === 0 ? 0 : 1,
+        bpmDiffPct: Math.round((index * 0.37 + 0.2) * 100) / 100,
+      }));
+    // The searcher's order is the ear's; a pick by the score takes the best scores of the whole gate, and a random one any.
+    const gate = pick === "score" ? [...found].sort((a, b) => (b.pairScore ?? 0) - (a.pairScore ?? 0))
+      : pick === "random" ? found.map((_, at) => found[(at * 5 + 3) % found.length]).filter((p): p is DoublePartner => p !== undefined)
+      : found;
+    const picked = gate.slice(0, limit ?? doubleSettings.length);
+    const figure = (p: DoublePartner) => (order === "score" ? p.pairScore : p.fit) ?? -1;
+    const partners = order === "picked" ? picked : [...picked].sort((a, b) => figure(b) - figure(a));
+    return {
+      seed: trackId, partners, issue: null, proPending: false, missing: 0, narrowing: mockNarrowing(),
+      scoring: scored ? { model: true, scored: partners.length, pending: 0 } : null,
+    };
+  };
   type MockEdit = {
     label: string; undo: () => void; redo: () => void;
     /** An Add Tracks to Playlist still open to its next slice (#499). */
@@ -2538,8 +2565,8 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // open in the order they were seeded in.
     setNewestFirstPlaylists: () => Promise.resolve(),
     // The lists of a browser are made here, not over LINK, so the settings only shape what the preview offers.
-    setDoubleSettings: (length, narrowed) => {
-      doubleSettings = { length, narrowed };
+    setDoubleSettings: (length, narrowed, choice) => {
+      doubleSettings = { ...doubleSettings, length, narrowed, ...(choice ?? {}) };
       return Promise.resolve();
     },
     // What is kept in an order is put back in it as the tree is edited here (`keepingOrders`).
@@ -2557,22 +2584,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     openNextWindow: () => wait(false),
     suggestNext: (playlist) => wait({ playlistId: playlist, playlistName: "Preview", tracks: [], seed: null, items: [] }),
     // A browser has no searcher next to it: ten of the preview's own tracks, after a pause long enough to see the spinner.
-    doublePartners: (trackId, limit) =>
-      new Promise((resolve) =>
-        setTimeout(() => {
-          const partners = all
-            .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
-            .slice(0, limit ?? doubleSettings.length)
-            .map((row, index) => ({
-              row,
-              fit: Math.max(40, 92 - index * 4),
-              score: Math.max(50, 96 - index * 3),
-              keyDistance: index % 3 === 0 ? 0 : 1,
-              bpmDiffPct: Math.round((index * 0.37 + 0.2) * 100) / 100,
-            }));
-          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0, narrowing: mockNarrowing() });
-        }, 900),
-      ),
+    doublePartners: (trackId, limit) => new Promise((resolve) => setTimeout(() => resolve(mockDoubles(trackId, limit)), 900)),
     // The same, for the tracks that follow: from the other end of the preview's list, and with no ear's percentage, as the real answer has none.
     transitionPartners: (trackId, limit) =>
       new Promise((resolve) =>
@@ -2585,10 +2597,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
               row,
               fit: null,
               score: Math.max(60, 100 - index * 2.5),
+              pairScore: null,
               keyDistance: index % 4 === 0 ? 0 : 1,
               bpmDiffPct: Math.round((index * 0.21 + 0.1) * 100) / 100,
             }));
-          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0, narrowing: mockNarrowing() });
+          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0, narrowing: mockNarrowing(), scoring: null });
         }, 900),
       ),
     buildNext: () => Promise.reject(new Error("Building a playlist requires the desktop app.")),

@@ -124,6 +124,11 @@ export interface MenuEntry<A> {
   busy?: boolean;
   /** Small text at the row's right edge: a percentage, a key. */
   detail?: string;
+  /**
+   * More small figures, left of `detail`, one column each: the pair score of a partner in the double-drop list. A list gives every
+   * row as many as the others, so the columns line up.
+   */
+  figures?: readonly string[];
   /** Its hover text, for what a label cut short does not show. */
   tip?: string;
   /** Choosing it leaves the menu open, because the next step is in the same submenu. */
@@ -774,6 +779,8 @@ export interface DoubleMenuPartner {
   artist: string;
   /** The ear's percentage, when the searcher has one. */
   fit: number | null;
+  /** The pair score of the searcher's double bar, when it worked one out. */
+  pairScore?: number | null;
   /** Key and tempo as a short line (`5A · 174`), empty when the track has neither. */
   facts: string;
   /** What the hover text says about the pair: key, tempo, scores. */
@@ -788,6 +795,16 @@ export interface DoubleMenuTarget {
   tip?: string;
 }
 
+/** The figures a list of doubles shows next to each track, and what the header over them says. */
+export interface DoubleColumns {
+  /** What the list was picked by, said short at the header's left: `Best by ear %`, `Best by score`, `Random pick`. */
+  picked: string;
+  /** Whether the pair score has a column of its own, left of the ear's percentage. */
+  score: boolean;
+  /** The figure the list is ordered by, marked in the header; `null` where it is as the searcher picked it. */
+  sortedBy: "ear" | "score" | null;
+}
+
 /** What the Calculate 10 Best Double Possibilities entry, and the Transition Possibilities one, shows under its arrow. */
 export type DoubleMenu =
   /** Not asked for yet: the click does that. */
@@ -798,7 +815,7 @@ export type DoubleMenu =
    * The partners, best first; `note` says what else there is to know (nothing found, tracks the library lacks), and `narrowing`
    * that the searcher kept to the playlists its review is narrowed to.
    */
-  | { status: "list"; partners: readonly DoubleMenuPartner[]; note?: string; narrowing?: string }
+  | { status: "list"; partners: readonly DoubleMenuPartner[]; note?: string; narrowing?: string; columns?: DoubleColumns }
   /** One of them is picked: which player does it go to? */
   | { status: "where"; partner: DoubleMenuPartner; targets: readonly DoubleMenuTarget[] };
 
@@ -853,14 +870,30 @@ export function doubleRows(menu: DoubleMenu, kind: PartnerKind = "double"): read
       // where none of the ten has one, the row shows what the order rests on.
       // A transition never has one, so its rows always show key and tempo.
       const anyFit = menu.partners.some((partner) => partner.fit !== null);
+      const { columns } = menu;
+      // A column of scores beside it already says what the order rests on, and the rows' widths must not differ: the facts are
+      // for the list that has nothing else to show.
+      const dashes = anyFit || columns?.score === true;
       const rows: MenuRow<TrackAction>[] = menu.partners.map((partner) => ({
         label: doublePartnerName(partner),
         action: pickAction(kind, partner.id),
-        detail:
-          partner.fit !== null ? `${Math.round(partner.fit)}%` : anyFit || partner.facts === "" ? "\u2013" : partner.facts,
+        ...(columns?.score === true
+          ? { figures: [partner.pairScore == null ? "\u2013" : `${Math.round(partner.pairScore)}%`] }
+          : {}),
+        detail: partner.fit !== null ? `${Math.round(partner.fit)}%` : dashes || partner.facts === "" ? "\u2013" : partner.facts,
         tip: partner.tip,
         keepOpen: true,
       }));
+      // The header says what the figures are, which one the list is ordered by, and what it was picked by.
+      if (columns !== undefined && rows.length > 0) {
+        const marked = (name: "ear" | "score", text: string) => (columns.sortedBy === name ? `${text} \u25be` : text);
+        rows.unshift({
+          label: columns.picked,
+          action: null,
+          ...(columns.score ? { figures: [marked("score", "Score")] } : {}),
+          detail: dashes ? marked("ear", "Ear") : "Key \u00b7 BPM",
+        });
+      }
       // Nothing found says so first, and then why: the searcher's reason, or the narrowing that left nothing to offer.
       if (rows.length === 0) rows.push({ label: kind === "transition" ? "No transition found" : "No partner found", action: null });
       const extra = [menu.narrowing, menu.note].filter((text): text is string => text !== undefined && text !== "");

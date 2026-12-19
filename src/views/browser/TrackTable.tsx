@@ -1832,6 +1832,8 @@ export const TrackTable = memo(function TrackTable({
    */
   const double = useDoublePartners({
     count: preferences.djSystem.partnerListLength,
+    pickedBy: preferences.djSystem.partnerPick,
+    orderedBy: preferences.djSystem.partnerOrder,
     decks: players,
     links: linkPlayers ?? NO_LINK_PLAYERS,
     onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),

@@ -199,6 +199,41 @@ export function AdvancedPane({ tab, summary }: {
             onChange={(partnersNarrowed) => update("djSystem", { partnersNarrowed })}
           />
           <Note>On, the lists come only from the playlists and folders the searcher's review is narrowed to (Szűkítés), when it has a narrowing. Off, from the whole library.</Note>
+          <Sub>Pick the best by</Sub>
+          <Select
+            label="Pick the best by"
+            value={dj.partnerPick}
+            choices={[
+              { value: "ear", label: "Ear's percentage" },
+              { value: "score", label: "Score" },
+              { value: "random", label: "Random" },
+            ]}
+            onChange={(partnerPick) => update("djSystem", { partnerPick })}
+          />
+          <Note>
+            Which tracks make the list of doubles. Ear's percentage: the searcher's own order (the taste level of its review counts). Score:
+            the pair score of its double bar, worked out for the closest tracks by the ear's percentage; a pair it has not scored before takes
+            about half a second, so the first list is slow and the next ones are quick. Random: any of the tracks that fit in key, tempo and
+            energy.
+          </Note>
+          <Sub>Order the list by</Sub>
+          <Select
+            label="Order the list by"
+            value={dj.partnerOrder}
+            choices={[
+              { value: "ear", label: "Ear's percentage" },
+              { value: "score", label: "Score" },
+              { value: "picked", label: "As picked" },
+            ]}
+            onChange={(partnerOrder) => update("djSystem", { partnerOrder })}
+          />
+          <Note>How the picked tracks are listed, in the menu and on a CDJ. As picked is the order the searcher chose them in.</Note>
+          <Toggle
+            label="Show the Score column"
+            checked={dj.partnerScoreColumn}
+            onChange={(partnerScoreColumn) => update("djSystem", { partnerScoreColumn })}
+          />
+          <Note>The menu's list of doubles gets the pair score next to the ear's percentage. A list picked or ordered by the score shows it either way.</Note>
         </Section>
         <Section title="Playlists">
           <Sub>When a track is already in the playlist</Sub>

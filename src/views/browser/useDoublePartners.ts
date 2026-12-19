@@ -15,9 +15,10 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
-import type { DeckId, DoublePartner, DoublePartners, RowDto } from "@/ipc/types";
+import type { DeckId, DoublePartner, DoublePartners, PartnerOrder, PartnerPick, RowDto } from "@/ipc/types";
 import {
   doublePartnerName,
+  type DoubleColumns,
   type DoubleMenu,
   type DoubleMenuPartner,
   type DoubleMenuTarget,
@@ -50,6 +51,9 @@ export interface DoubleDeps {
   kind?: PartnerKind;
   /** How many partners it asks for: Preferences › Advanced › Double Possibilities. Ten when left out. */
   count?: number;
+  /** What the best doubles are picked by and what the list is ordered by (Preferences › Advanced › Double Possibilities), for the header over the figures. */
+  pickedBy?: PartnerPick;
+  orderedBy?: PartnerOrder;
   /** How many decks the layout draws; the menu offers those and no others. */
   decks: number;
   /** The CDJs on the link. */
@@ -73,7 +77,16 @@ export interface DoubleState {
   reset: () => void;
 }
 
-export function useDoublePartners({ kind = "double", count = DEFAULT_COUNT, decks, links, onLoadDeck, onLoadLink }: DoubleDeps): DoubleState {
+export function useDoublePartners({
+  kind = "double",
+  count = DEFAULT_COUNT,
+  pickedBy = "ear",
+  orderedBy = "ear",
+  decks,
+  links,
+  onLoadDeck,
+  onLoadLink,
+}: DoubleDeps): DoubleState {
   const phaseRef = useRef<Phase>({ at: "idle" });
   const [phase, setPhase] = useState<Phase>(phaseRef.current);
   /** Which ask an answer belongs to: one that comes after the menu closed is dropped. */
@@ -142,12 +155,19 @@ export function useDoublePartners({ kind = "double", count = DEFAULT_COUNT, deck
     put({ at: "idle" });
   }, [put]);
 
-  const menu = useMemo<DoubleMenu>(() => menuOf(phase, decks, links, kind), [phase, decks, links, kind]);
+  const menu = useMemo<DoubleMenu>(() => menuOf(phase, decks, links, kind, pickedBy, orderedBy), [phase, decks, links, kind, pickedBy, orderedBy]);
   return { menu, start, pick, back, load, reset };
 }
 
 /** The submenu's data for a phase. */
-function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[], kind: PartnerKind): DoubleMenu {
+function menuOf(
+  phase: Phase,
+  decks: number,
+  links: readonly DoubleLinkPlayer[],
+  kind: PartnerKind,
+  pick: PartnerPick,
+  order: PartnerOrder,
+): DoubleMenu {
   switch (phase.at) {
     case "idle":
       return { status: "idle" };
@@ -161,6 +181,8 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[],
       return {
         status: "list",
         partners: phase.result.partners.map(partnerOf),
+        // Only a double has figures to head: a transition shows its key and tempo.
+        ...(kind === "double" ? { columns: columnsOf(phase.result, pick, order) } : {}),
         ...(narrowing ? { narrowing } : {}),
         ...(note ? { note } : {}),
       };
@@ -173,6 +195,21 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[],
     default:
       return { status: "idle" };
   }
+}
+
+/**
+ * The header over a list of doubles: the pair score has a column when the searcher worked scores out (it has a trained model), the
+ * ear's percentage always has one, and the one the list is ordered by is marked. A pick by score the searcher could not make (no
+ * model) was made by the ear's percentage, and the header says that.
+ */
+function columnsOf(result: DoublePartners, pick: PartnerPick, order: PartnerOrder): DoubleColumns {
+  const score = result.scoring?.model === true;
+  const by = pick === "score" && score ? "score" : pick === "random" ? "random" : "ear";
+  return {
+    picked: by === "score" ? "Best by score" : by === "random" ? "Random pick" : "Best by ear %",
+    score,
+    sortedBy: order === "picked" || (order === "score" && !score) ? null : order,
+  };
 }
 
 /**
@@ -196,6 +233,12 @@ function noteOf(result: DoublePartners, kind: PartnerKind): string | undefined {
   if (kind === "double" && result.partners.length > 0 && result.partners.every((partner) => partner.fit === null)) {
     notes.push("No ear percentage yet: ordered by key, tempo and energy");
   }
+  // What the searcher did about the scores, when it was asked for them.
+  const { scoring } = result;
+  if (kind === "double" && scoring !== null) {
+    if (!scoring.model) notes.push("No pair-score model trained yet, so there is no score");
+    else if (scoring.pending > 0) notes.push(`${scoring.pending} scores still being worked out: open the list again in a minute`);
+  }
   if (result.missing > 0) notes.push(`${result.missing} more not in this library`);
   if (result.proPending && result.partners.length > 0) notes.push("the order may still improve");
   return notes.length > 0 ? notes.join(" · ") : undefined;
@@ -212,7 +255,8 @@ function partnerOf(partner: DoublePartner): DoubleMenuPartner {
     row.key,
     formatBpm(row.bpmX100) && `${formatBpm(row.bpmX100)} BPM`,
     partner.fit === null ? "" : `ear ${Math.round(partner.fit)}%`,
-    `score ${Math.round(partner.score)}`,
+    partner.pairScore === null ? "" : `score ${Math.round(partner.pairScore)}%`,
+    `closeness ${Math.round(partner.score)}`,
     partner.keyDistance === null ? "" : `key distance ${partner.keyDistance}`,
     partner.bpmDiffPct === null ? "" : `tempo ${partner.bpmDiffPct}% apart`,
   ].filter((fact) => fact !== "");
@@ -221,6 +265,7 @@ function partnerOf(partner: DoublePartner): DoubleMenuPartner {
     title: row.title,
     artist: row.artist,
     fit: partner.fit,
+    pairScore: partner.pairScore,
     facts: [row.key, compactBpm(row.bpmX100)].filter((fact) => fact !== "").join(" · "),
     tip: `${doublePartnerName(row)}\n${facts.join(" · ")}`,
   };

@@ -15,7 +15,7 @@ import { KEY_PRESETS, type KeyPreset } from "./keyPresets";
 import type { KeyChord } from "./shortcuts";
 import { toCamelot, type TrafficLightReach } from "./camelot";
 import type {
-  FolderOrder, KeyDisplay, MenuSlot, OverviewWaveform, WaveformColor, WaveformPosition,
+  FolderOrder, KeyDisplay, MenuSlot, OverviewWaveform, PartnerOrder, PartnerPick, WaveformColor, WaveformPosition,
 } from "@/ipc/types";
 
 /** BEAT SYNC matches the tempo and the bar; BPM SYNC the tempo alone. */
@@ -271,6 +271,19 @@ export interface DjSystemPreferences {
    */
   partnersNarrowed: boolean;
   /**
+   * What the best N of a list of doubles are picked by: the ear's percentage (with the taste level of the searcher's REVIEW tab),
+   * the pair score of its double bar, or any that fit (the searcher's gate has already left only tracks whose key, tempo and
+   * energy do). Transitions have no such choice.
+   */
+  partnerPick: PartnerPick;
+  /** What the picked doubles are ordered by when listed (the menu and the lists on a CDJ): the ear's percentage, the score, or as picked. */
+  partnerOrder: PartnerOrder;
+  /**
+   * The track menu's list of doubles shows the pair score as a column. The searcher then works the scores out, which takes about
+   * half a second for a pair it has not scored before. A list picked or ordered by the score shows it either way.
+   */
+  partnerScoreColumn: boolean;
+  /**
    * The folders of playlists kept in an order (Order by in the tree's menu), by folder id; `root` is the Playlists heading. A
    * list made in one is put where the order puts it, whoever makes it and after a restart. The ids are only good for the library
    * they were chosen in.
@@ -280,6 +293,10 @@ export interface DjSystemPreferences {
 
 /** The length of the lists of Double and Transition Possibilities: its range, and what it is until it is changed. */
 export const PARTNER_LIST = { min: 1, max: 50, default: 10 } as const;
+
+/** What the best doubles can be picked by, and what the picked ones can be ordered by. */
+export const PARTNER_PICKS: readonly PartnerPick[] = ["ear", "score", "random"];
+export const PARTNER_ORDERS: readonly PartnerOrder[] = ["ear", "score", "picked"];
 
 /** The orders a folder of playlists can be kept in. */
 export const FOLDER_ORDERS: readonly FolderOrder[] = ["name", "-name", "created", "-created"];
@@ -469,6 +486,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
     keepNewestList: true,
     partnerListLength: PARTNER_LIST.default,
     partnersNarrowed: true,
+    partnerPick: "ear",
+    partnerOrder: "ear",
+    partnerScoreColumn: true,
     folderOrders: {},
   },
   usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
@@ -671,6 +691,9 @@ export function sanitisePreferences(value: unknown): Preferences {
         ? dj.partnerListLength
         : d.djSystem.partnerListLength,
       partnersNarrowed: bool(dj.partnersNarrowed, d.djSystem.partnersNarrowed),
+      partnerPick: oneOf(dj.partnerPick, PARTNER_PICKS, d.djSystem.partnerPick),
+      partnerOrder: oneOf(dj.partnerOrder, PARTNER_ORDERS, d.djSystem.partnerOrder),
+      partnerScoreColumn: bool(dj.partnerScoreColumn, d.djSystem.partnerScoreColumn),
       folderOrders: folderOrdersOf(dj.folderOrders),
     },
     advanced: {

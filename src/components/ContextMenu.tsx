@@ -153,7 +153,9 @@ export function ContextMenu<A extends string>({
                 className={styles.submenu}
                 // A list with a figure at the end of each row, which is cut
                 // short rather than let it run as wide as the window.
-                data-list={row.items.some((child) => child !== SEPARATOR && child.detail !== undefined) || undefined}
+                data-list={
+                  row.items.some((child) => child !== SEPARATOR && (child.detail !== undefined || child.figures !== undefined)) || undefined
+                }
                 role="menu"
                 aria-label={row.label}
               >
@@ -181,6 +183,9 @@ export function ContextMenu<A extends string>({
                       {child.checked ? <span className={styles.tick} aria-hidden /> : null}
                       {child.busy ? <span className={styles.spinner} aria-hidden /> : null}
                       <span className={styles.label}>{child.label}</span>
+                      {child.figures?.map((figure, column) => (
+                        <span key={column} className={styles.figure}>{figure}</span>
+                      ))}
                       {child.detail === undefined ? null : <span className={styles.detail}>{child.detail}</span>}
                     </button>
                   ),

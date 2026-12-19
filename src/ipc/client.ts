@@ -355,7 +355,8 @@ async function realBackend(): Promise<Backend> {
     onStemsAuto: (listener) => subscribe<StemsAuto>("stems:auto", listener),
     setPlayerTagPlaylist: (playlist) => invoke<void>("set_player_tag_playlist", { playlist }),
     setNewestFirstPlaylists: (playlists) => invoke<void>("set_newest_first_playlists", { playlists }),
-    setDoubleSettings: (length, narrowed) => invoke<void>("set_double_settings", { length, narrowed }),
+    setDoubleSettings: (length, narrowed, choice) =>
+      invoke<void>("set_double_settings", { length, narrowed, pick: choice?.pick, order: choice?.order, score: choice?.score }),
     setFolderOrders: (orders, language) => invoke<void>("set_folder_orders", { orders, language: language ?? null }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),

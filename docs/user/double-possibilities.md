@@ -21,14 +21,29 @@ and **Calculate 25 Best Transition Possibilities**.
    it). Click it.
 2. A small menu opens beside the entry with a spinner while the searcher
    works. It is usually a second or two.
-3. The best come up, best first (ten unless you set another number). A row's right edge shows the ear's
-   percentage for the pair when the searcher has one. Few tracks have been
-   measured so far, so for most tracks there is no percentage at all: the rows
-   then show their key and tempo (`5A · 174`) and the last row says the order
-   rests on key, tempo and energy. A dash means that one pair has no
-   percentage while others in the list do. Pointing at a row shows its key,
-   tempo, the searcher's own score and how far apart the two tracks are in key
-   and tempo.
+3. The best come up (ten unless you set another number). A header row over the
+   list says what the figures are: **Score** and **Ear**, and a small arrow
+   marks the one the list is ordered by. Its left side says what the list was
+   picked by (`Best by ear %`, `Best by score` or `Random pick`; see
+   [below](#how-many-from-where-and-in-what-order)).
+   - **Score** is the pair score the searcher's double bar shows: how likely
+     the software thinks you would call the two a double. It needs the
+     searcher's trained pair model; without one the column is left out and a
+     line at the foot says so. A dash is a pair it cannot score.
+   - **Ear** is the ear's percentage for the pair when the searcher has one.
+     Few tracks have been measured so far, so for most tracks there is no
+     percentage at all: where the list has no score either, the rows then show
+     their key and tempo (`5A · 174`) and the last row says the order rests on
+     key, tempo and energy. A dash means that one pair has no percentage while
+     others in the list do.
+
+   Pointing at a row shows its key, tempo, the ear's percentage and the score,
+   how close the searcher found the two in key, tempo and energy
+   (*closeness*, 0 to 100), and how far apart they are in key and tempo.
+   A score the searcher has not worked out before takes about half a second a
+   pair, so the first list for a track can take ten seconds or more; the next
+   one comes at once. If it ran out of time, the foot of the menu says how many
+   scores are still being worked out: open the list again in a minute.
 4. Click a track. The menu asks **which player** to load it into:
    - **Player 1** and **Player 2 (this window)**: the decks of this window,
      as many as the layout draws;
@@ -50,18 +65,19 @@ first, and the list is what to load next.
 - The order is the one the searcher's own NEXT list has in its transition
   mode: key, tempo and energy, and the pairs real sets played one after
   another come first.
-- There is no ear's percentage. The ear rates two drops sounding together,
-  which says nothing about a track that follows. Every row shows its key and
-  tempo (`5A · 174`); pointing at it shows the searcher's score and how far
-  apart the two tracks are in key and tempo.
+- There is no ear's percentage and no pair score. The ear rates two drops
+  sounding together, which says nothing about a track that follows. Every row
+  shows its key and tempo (`5A · 174`); pointing at it shows the searcher's
+  closeness figure and how far apart the two tracks are in key and tempo.
+  The settings for picking and ordering below do not touch it.
 - The two entries do not share a list: asking one does not ask the other, and
   each has its own way back.
 
-## How many, and from where
+## How many, from where, and in what order
 
-**Preferences › Advanced › Browse › Double Possibilities** has two settings, and
-they hold for the menu entries and for the lists on a player alike. A change
-takes effect at once; nothing has to be restarted.
+**Preferences › Advanced › Browse › Double Possibilities** has these settings,
+and they hold for the menu entries and for the lists on a player alike. A
+change takes effect at once; nothing has to be restarted.
 
 - **The length of the lists**: 1 to 50 tracks, ten at first. The menu entries
   are named after it, and a list on a player holds that many rows.
@@ -76,6 +92,30 @@ takes effect at once; nothing has to be restarted.
   library is in play. If the narrowing leaves nothing that fits, the menu
   says **No partner found** and gives the searcher's reason, with how big the
   narrowing is.
+- **Pick the best by** (doubles only), **Ear's percentage** at first: which
+  tracks make the list.
+  - *Ear's percentage*: the searcher's own order. It also counts how often you
+    have played a track and its energy, as the taste level on the searcher's
+    REVIEW tab says, so the ear's percentages alone are not in strict order.
+  - *Score*: the pair score. A score is worked out for one pair at a time, so
+    the searcher scores the closest tracks by the ear's percentage (at least
+    sixty, three times the length of the list for a long one) and takes the
+    best of those. The first list for a track is slow (a quarter of a minute
+    or more for a long one); what it does not finish in time it finishes by
+    itself, and the next list is quick.
+  - *Random*: any of the tracks the searcher's gate lets through, which are
+    those whose key, tempo and energy fit, so a random list is a random
+    sample of tracks that could work. Each time it is a different sample.
+- **Order the list by** (doubles only), **Ear's percentage** at first: how the
+  picked tracks are listed. *Score* puts the best pair score first; *As
+  picked* keeps the order the searcher chose them in. Picking happens first:
+  ordering never brings in a track the pick left out.
+- **Show the Score column**, on at first: the menu's list of doubles shows the
+  pair score next to the ear's percentage. Turn it off to spare the searcher
+  the scoring when the list is picked and ordered by the ear's percentage. A
+  list picked or ordered by the score shows the column either way. The lists
+  on a player have no columns, so this does not show there; picking and
+  ordering by the score does hold, with only a few seconds for the scoring.
 
 ## On a player
 
