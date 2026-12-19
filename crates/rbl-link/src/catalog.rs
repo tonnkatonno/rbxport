@@ -96,8 +96,9 @@ pub trait Source: Send + Sync {
     }
     /// The players that hold a track of ours, as `(player number, track id)`,
     /// while the partner search can be asked: the lists the `extras` folder
-    /// offers for the best double-drop partners are made for these tracks.
-    /// Empty when there is nobody to ask or nothing held.
+    /// offers for the best double-drop partners and the best transitions are
+    /// made for these tracks. Empty when there is nobody to ask or nothing
+    /// held.
     fn partner_decks(&self) -> Vec<(u8, u32)> {
         Vec::new()
     }
@@ -105,6 +106,12 @@ pub trait Source: Send + Sync {
     /// first, at most ten. Slow compared with the rest of the source, since it
     /// asks another program; empty when that program cannot say.
     fn double_partners(&self, _seed: u32) -> Vec<u32> {
+        Vec::new()
+    }
+    /// The ids of the tracks that go best after `seed` as the next track of a
+    /// mix, best first, at most ten. Asked of the same program as
+    /// [`Self::double_partners`], and as slow; empty when it cannot say.
+    fn transition_partners(&self, _seed: u32) -> Vec<u32> {
         Vec::new()
     }
     fn artist_role_names(&self, _role: ArtistRole) -> Vec<(u32, String)> { Vec::new() }
@@ -167,24 +174,69 @@ const QUERY_CACHE: usize = 24;
 /// Artwork is disk-bound and can be comparatively large, so bound it by bytes.
 const ARTWORK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// The top-level folder the app keeps the lists it makes for itself in; the
-/// partner lists are offered at the head of it.
+/// lists made for the players are offered at the head of it.
 const EXTRAS_FOLDER: &str = "extras";
-/// The partner lists go by the ids above this, one for each player number: the
-/// very top of what a signed 32-bit number holds, which a player that reads ids
-/// as signed still takes for a positive one. A library's own list that has such
-/// an id is its own list, not a partner list ([`IndexCatalog::is_partner_list`]).
-const PARTNER_LISTS: u32 = 0x7fff_ff00;
+/// The lists made for the players go by the ids above these, one for each
+/// player number, a block of 256 for each kind: the very top of what a signed
+/// 32-bit number holds, which a player that reads ids as signed still takes for
+/// a positive one. A library's own list that has such an id is its own list,
+/// not one of ours ([`IndexCatalog::deck_list`]).
+const DOUBLE_LISTS: u32 = 0x7fff_ff00;
+const TRANSITION_LISTS: u32 = 0x7fff_fe00;
 /// How many partners a player is shown.
 const PARTNERS_SHOWN: usize = 10;
 
-/// The id the partner list of `player` goes by.
-fn partner_list_id(player: u8) -> u32 {
-    PARTNER_LISTS + u32::from(player)
+/// What a list made for a player holds: the tracks that go best with the one
+/// it holds as a double drop, or the ones that go best after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeckKind {
+    Doubles,
+    Transitions,
 }
 
-/// The player a list id is the partner list of, if it is one.
-fn partner_list_player(id: u32) -> Option<u8> {
-    id.checked_sub(PARTNER_LISTS).and_then(|n| u8::try_from(n).ok()).filter(|&n| n != 0)
+impl DeckKind {
+    /// The kinds, in the order a player's lists are offered.
+    const ALL: [Self; 2] = [Self::Doubles, Self::Transitions];
+
+    /// The id its block of lists starts at.
+    fn base(self) -> u32 {
+        match self {
+            Self::Doubles => DOUBLE_LISTS,
+            Self::Transitions => TRANSITION_LISTS,
+        }
+    }
+
+    /// What the player's screen calls the list, before the player and the track.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Doubles => "Doubles",
+            Self::Transitions => "Transitions",
+        }
+    }
+}
+
+/// A list made for a player: of one kind, for the track the player holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeckList {
+    kind: DeckKind,
+    player: u8,
+}
+
+impl DeckList {
+    /// The id the list goes by.
+    fn id(self) -> u32 {
+        self.kind.base() + u32::from(self.player)
+    }
+
+    /// The list an id is, if it is one of the ids lists made for a player go by.
+    fn of(id: u32) -> Option<Self> {
+        DeckKind::ALL.into_iter().find_map(|kind| {
+            id.checked_sub(kind.base())
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|&player| player != 0)
+                .map(|player| Self { kind, player })
+        })
+    }
 }
 
 struct QueryCacheEntry {
@@ -657,9 +709,10 @@ impl IndexCatalog {
                 let lists = library.playlists();
                 let mut rows = Self::folder(&lists, *parent);
                 if Self::extras_folder(&lists) == Some(*parent) {
-                    // The partner lists come first: they are the rows that
-                    // are made for the moment, the others are always there.
-                    rows.splice(0..0, self.partner_rows(library));
+                    // The lists made for the players come first: they are the
+                    // rows that are made for the moment, the others are always
+                    // there.
+                    rows.splice(0..0, self.deck_rows(library));
                 }
                 rows
             }
@@ -869,9 +922,9 @@ impl IndexCatalog {
                     .filter(|&(row, _)| wanted.contains(&Self::key_id(library, row)))
                     .collect()
             }
-            // The partner list of a player (offered at the head of the `extras`
+            // A list made for a player (offered at the head of the `extras`
             // folder): not in the library, made out of the partner search.
-            TrackScope::Playlist(id) if Self::is_partner_list(library, *id) => {
+            TrackScope::Playlist(id) if Self::deck_list(library, *id).is_some() => {
                 self.partners_of_deck(library, *id)
             }
             TrackScope::Playlist(id) => {
@@ -1194,27 +1247,28 @@ impl IndexCatalog {
             .and_then(|i| u32::try_from(*lists.ids.get(i)?).ok())
     }
 
-    /// Whether `id` is the partner list of a player, and not a list of the
-    /// library that happens to have such an id.
-    fn is_partner_list(library: &Library, id: u32) -> bool {
-        partner_list_player(id).is_some() && library.playlists().index_of(u64::from(id)).is_none()
+    /// The list `id` is, when it is one made for a player, and not a list of
+    /// the library that happens to have such an id.
+    fn deck_list(library: &Library, id: u32) -> Option<DeckList> {
+        DeckList::of(id).filter(|_| library.playlists().index_of(u64::from(id)).is_none())
     }
 
     /// Whether a menu is made of what the players hold at the moment it is
     /// asked for, and so cannot be kept: the `extras` folder, which starts
-    /// with the partner lists, and the partner lists themselves.
+    /// with the lists made for the players, and those lists themselves.
     fn follows_the_decks(library: &Library, query: &Query) -> bool {
         match query {
             Query::Folder(parent) => Self::extras_folder(&library.playlists()) == Some(*parent),
-            Query::Tracks { scope: TrackScope::Playlist(id), .. } => Self::is_partner_list(library, *id),
+            Query::Tracks { scope: TrackScope::Playlist(id), .. } => Self::deck_list(library, *id).is_some(),
             _ => false,
         }
     }
 
-    /// The partner lists the `extras` folder starts with: one for each player
-    /// that holds a track of ours, named for the player and the track so the
-    /// player's screen says what the list is the partners of.
-    fn partner_rows(&self, library: &Library) -> Vec<Row> {
+    /// The lists the `extras` folder starts with: for each player that holds a
+    /// track of ours, one of the best doubles and one of the best transitions,
+    /// the player's two together. Each is named for its kind, the player and
+    /// the track, so the player's screen says what the list is of.
+    fn deck_rows(&self, library: &Library) -> Vec<Row> {
         let mut decks = self.source.partner_decks();
         decks.sort_by_key(|&(player, _)| player);
         decks.dedup_by_key(|&mut (player, _)| player);
@@ -1222,9 +1276,12 @@ impl IndexCatalog {
             .into_iter()
             .filter_map(|(player, track)| {
                 let row = library.row_of_id(u64::from(track))?;
-                Some(Row::List {
-                    id: partner_list_id(player),
-                    name: format!("Partners {player} \u{b7} {}", library.title.get(row as usize)),
+                Some((player, library.title.get(row as usize)))
+            })
+            .flat_map(|(player, title)| {
+                DeckKind::ALL.into_iter().map(move |kind| Row::List {
+                    id: DeckList { kind, player }.id(),
+                    name: format!("{} {player} \u{b7} {title}", kind.name()),
                     folder: false,
                     position: 0,
                 })
@@ -1232,11 +1289,12 @@ impl IndexCatalog {
             .collect()
     }
 
-    /// The rows of a partner list: the best partners of the track its player
-    /// holds now, in the order the partner search ranks them, numbered from 1.
-    /// Nothing when the player holds no track of ours any more.
+    /// The rows of a list made for a player: the best partners of the track
+    /// the player holds now, of the kind the list is, in the order the partner
+    /// search ranks them, numbered from 1. Nothing when the player holds no
+    /// track of ours any more.
     fn partners_of_deck(&self, library: &Library, list: u32) -> Vec<(rbl_index::Row, u32)> {
-        let Some(player) = partner_list_player(list) else {
+        let Some(DeckList { kind, player }) = DeckList::of(list) else {
             return Vec::new();
         };
         let Some(seed) = self
@@ -1247,19 +1305,21 @@ impl IndexCatalog {
         else {
             return Vec::new();
         };
-        self.partner_rows_of(library, seed)
+        self.partner_rows_of(library, seed, kind)
             .into_iter()
             .enumerate()
             .map(|(i, row)| (row, u32::try_from(i + 1).unwrap_or(u32::MAX)))
             .collect()
     }
 
-    /// The library rows of the best partners of `seed`, best first; the ones
-    /// the library does not hold, and the seed itself, left out.
-    fn partner_rows_of(&self, library: &Library, seed: u32) -> Vec<rbl_index::Row> {
-        self.source
-            .double_partners(seed)
-            .into_iter()
+    /// The library rows of the best partners of `seed` of `kind`, best first;
+    /// the ones the library does not hold, and the seed itself, left out.
+    fn partner_rows_of(&self, library: &Library, seed: u32, kind: DeckKind) -> Vec<rbl_index::Row> {
+        let ids = match kind {
+            DeckKind::Doubles => self.source.double_partners(seed),
+            DeckKind::Transitions => self.source.transition_partners(seed),
+        };
+        ids.into_iter()
             .filter(|&id| id != seed)
             .filter_map(|id| library.row_of_id(u64::from(id)))
             .take(PARTNERS_SHOWN)
@@ -1801,7 +1861,7 @@ impl Catalog for IndexCatalog {
                 return true;
             };
             // Worked out each time it is asked, as a smart playlist is.
-            if Self::is_partner_list(&library, *id) {
+            if Self::deck_list(&library, *id).is_some() {
                 return false;
             }
             let playlists = library.playlists();
@@ -2765,12 +2825,14 @@ mod tests {
     }
 
     /// A source whose players hold tracks and whose partner search says what
-    /// it was told to.
+    /// it was told to, for doubles and for transitions.
     struct Decked {
         library: Arc<Library>,
         decks: Mutex<Vec<(u8, u32)>>,
         partners: HashMap<u32, Vec<u32>>,
+        transitions: HashMap<u32, Vec<u32>>,
         asked: Mutex<Vec<u32>>,
+        asked_transitions: Mutex<Vec<u32>>,
     }
 
     impl Source for Decked {
@@ -2790,18 +2852,32 @@ mod tests {
             self.asked.lock().push(seed);
             self.partners.get(&seed).cloned().unwrap_or_default()
         }
+        fn transition_partners(&self, seed: u32) -> Vec<u32> {
+            self.asked_transitions.lock().push(seed);
+            self.transitions.get(&seed).cloned().unwrap_or_default()
+        }
     }
 
     /// The library with a top-level `extras` folder (id 1002) holding one
     /// list (id 1003), over a source with these players and partners.
     fn decked(decks: &[(u8, u32)], partners: &[(u32, &[u32])]) -> (IndexCatalog, Arc<Decked>) {
-        decked_over(library(), decks, partners)
+        decked_over(library(), decks, partners, &[])
+    }
+
+    /// [`decked`], with the tracks the search names after each track too.
+    fn decked_both(
+        decks: &[(u8, u32)],
+        partners: &[(u32, &[u32])],
+        transitions: &[(u32, &[u32])],
+    ) -> (IndexCatalog, Arc<Decked>) {
+        decked_over(library(), decks, partners, transitions)
     }
 
     fn decked_over(
         mut lib: Library,
         decks: &[(u8, u32)],
         partners: &[(u32, &[u32])],
+        transitions: &[(u32, &[u32])],
     ) -> (IndexCatalog, Arc<Decked>) {
         let extras = add_folder(&mut lib, "extras");
         let newest = add_playlist(&mut lib, "Newest", &[2, 1, 0]);
@@ -2812,7 +2888,9 @@ mod tests {
             library: Arc::new(lib),
             decks: Mutex::new(decks.to_vec()),
             partners: partners.iter().map(|&(seed, ids)| (seed, ids.to_vec())).collect(),
+            transitions: transitions.iter().map(|&(seed, ids)| (seed, ids.to_vec())).collect(),
             asked: Mutex::new(Vec::new()),
+            asked_transitions: Mutex::new(Vec::new()),
         });
         let catalog = IndexCatalog::new(Arc::clone(&source) as Arc<dyn Source>, Played::default());
         (catalog, source)
@@ -2828,19 +2906,32 @@ mod tests {
     }
 
     #[test]
-    fn the_extras_folder_starts_with_a_partner_list_for_each_player_holding_a_track() {
+    fn the_extras_folder_starts_with_a_list_of_doubles_and_one_of_transitions_for_each_player_holding_a_track() {
         let (c, _) = decked(&[(2, 11), (1, 10)], &[]);
         let rows = c.list(&Query::Folder(1002));
-        // In player order, named for the player and its track, and no folders.
+        // In player order, a player's two together, named for the kind, the player and its track, and no folders.
         assert_eq!(
             names(&rows),
-            ["Partners 1 \u{b7} Zebra", "Partners 2 \u{b7} Apple", "extras - Playlist", "Newest"]
+            [
+                "Doubles 1 \u{b7} Zebra",
+                "Transitions 1 \u{b7} Zebra",
+                "Doubles 2 \u{b7} Apple",
+                "Transitions 2 \u{b7} Apple",
+                "extras - Playlist",
+                "Newest"
+            ]
         );
-        assert_eq!(ids(&rows), [PARTNER_LISTS + 1, PARTNER_LISTS + 2, 1002, 1003]);
+        assert_eq!(
+            ids(&rows),
+            [DOUBLE_LISTS + 1, TRANSITION_LISTS + 1, DOUBLE_LISTS + 2, TRANSITION_LISTS + 2, 1002, 1003]
+        );
         assert!(matches!(rows[0], Row::List { folder: false, .. }));
+        assert!(matches!(rows[1], Row::List { folder: false, .. }));
         // No other folder is touched, nor the top.
         assert!(c.list(&Query::Folder(1000)).is_empty(), "the other folder is as it was");
-        assert!(!names(&c.list(&Query::Folder(0))).iter().any(|name| name.starts_with("Partners")));
+        assert!(!names(&c.list(&Query::Folder(0)))
+            .iter()
+            .any(|name| name.starts_with("Doubles") || name.starts_with("Transitions")));
     }
 
     #[test]
@@ -2855,40 +2946,40 @@ mod tests {
     #[test]
     fn the_folder_follows_the_players_and_is_not_kept() {
         let (c, source) = decked(&[(1, 10)], &[]);
-        assert_eq!(names(&c.list(&Query::Folder(1002)))[0], "Partners 1 \u{b7} Zebra");
+        assert_eq!(names(&c.list(&Query::Folder(1002)))[..2], ["Doubles 1 \u{b7} Zebra", "Transitions 1 \u{b7} Zebra"]);
         // The same menu asked again after the deck took another track.
         *source.decks.lock() = vec![(1, 12)];
-        assert_eq!(names(&c.list(&Query::Folder(1002)))[0], "Partners 1 \u{b7} Mango");
+        assert_eq!(names(&c.list(&Query::Folder(1002)))[..2], ["Doubles 1 \u{b7} Mango", "Transitions 1 \u{b7} Mango"]);
         *source.decks.lock() = Vec::new();
         assert_eq!(names(&c.list(&Query::Folder(1002)))[0], "extras - Playlist");
     }
 
     #[test]
-    fn a_partner_list_holds_the_best_partners_of_the_track_its_player_holds() {
+    fn a_list_of_doubles_holds_the_best_doubles_of_the_track_its_player_holds() {
         let (c, source) = decked(&[(1, 10)], &[(10, &[12, 99, 11, 10]), (11, &[10])]);
         let track = |id, position| Row::Track { id, position };
         // The searcher's order; the track the library lacks and the seed itself are left out.
-        assert_eq!(playlist_tracks(&c, PARTNER_LISTS + 1), vec![track(12, 1), track(11, 2)]);
+        assert_eq!(playlist_tracks(&c, DOUBLE_LISTS + 1), vec![track(12, 1), track(11, 2)]);
         assert_eq!(*source.asked.lock(), [10]);
         // Worked out again each time: the player holds another track now.
         *source.decks.lock() = vec![(1, 11)];
-        assert_eq!(playlist_tracks(&c, PARTNER_LISTS + 1), vec![track(10, 1)]);
+        assert_eq!(playlist_tracks(&c, DOUBLE_LISTS + 1), vec![track(10, 1)]);
         // A player that holds nothing, and one that never did, have nothing.
         *source.decks.lock() = Vec::new();
-        assert_eq!(playlist_tracks(&c, PARTNER_LISTS + 1), Vec::<Row>::new());
-        assert_eq!(playlist_tracks(&c, PARTNER_LISTS + 2), Vec::<Row>::new());
+        assert_eq!(playlist_tracks(&c, DOUBLE_LISTS + 1), Vec::<Row>::new());
+        assert_eq!(playlist_tracks(&c, DOUBLE_LISTS + 2), Vec::<Row>::new());
         // Counted as a smart list is, not as a stored one.
-        assert!(!c.listed(&TrackScope::Playlist(PARTNER_LISTS + 1)));
+        assert!(!c.listed(&TrackScope::Playlist(DOUBLE_LISTS + 1)));
     }
 
     #[test]
-    fn a_partner_list_is_cut_to_ten() {
+    fn a_list_made_for_a_player_is_cut_to_ten() {
         let tracks: Vec<TestTrack> =
             (100..115).map(|id| TestTrack { id, title: "T", ..TestTrack::default() }).collect();
         let partners: Vec<u32> = (101..115).collect();
         // The library's only list is the folder, so its id is 1000 and the player's list follows the same rule.
-        let (c, _) = decked_over(library_from(&tracks), &[(3, 100)], &[(100, &partners)]);
-        let rows = playlist_tracks(&c, PARTNER_LISTS + 3);
+        let (c, _) = decked_over(library_from(&tracks), &[(3, 100)], &[(100, &partners)], &[]);
+        let rows = playlist_tracks(&c, DOUBLE_LISTS + 3);
         assert_eq!(ids(&rows), (101..111).collect::<Vec<u32>>());
         let numbered: Vec<u32> = rows
             .iter()
@@ -2898,6 +2989,65 @@ mod tests {
             })
             .collect();
         assert_eq!(numbered, (1..=10).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn a_list_of_transitions_holds_the_best_transitions_of_the_track_its_player_holds() {
+        let (c, source) = decked_both(&[(1, 10)], &[(10, &[12])], &[(10, &[11, 99, 12, 10]), (11, &[10])]);
+        let track = |id, position| Row::Track { id, position };
+        // The searcher's order; the track the library lacks and the seed itself are left out.
+        assert_eq!(playlist_tracks(&c, TRANSITION_LISTS + 1), vec![track(11, 1), track(12, 2)]);
+        assert_eq!(*source.asked_transitions.lock(), [10]);
+        assert!(source.asked.lock().is_empty(), "the doubles were not asked for");
+        // Worked out again each time: the player holds another track now.
+        *source.decks.lock() = vec![(1, 11)];
+        assert_eq!(playlist_tracks(&c, TRANSITION_LISTS + 1), vec![track(10, 1)]);
+        // A player that holds nothing, and one that never did, have nothing.
+        *source.decks.lock() = Vec::new();
+        assert_eq!(playlist_tracks(&c, TRANSITION_LISTS + 1), Vec::<Row>::new());
+        assert_eq!(playlist_tracks(&c, TRANSITION_LISTS + 2), Vec::<Row>::new());
+        // Counted as a smart list is, not as a stored one.
+        assert!(!c.listed(&TrackScope::Playlist(TRANSITION_LISTS + 1)));
+    }
+
+    #[test]
+    fn the_two_lists_of_a_player_are_each_their_own_search() {
+        let (c, source) = decked_both(&[(1, 10)], &[(10, &[12, 11])], &[(10, &[11, 12])]);
+        assert_eq!(ids(&playlist_tracks(&c, DOUBLE_LISTS + 1)), [12, 11]);
+        assert_eq!(ids(&playlist_tracks(&c, TRANSITION_LISTS + 1)), [11, 12]);
+        // Opening one asks only its own question.
+        assert_eq!(*source.asked.lock(), [10]);
+        assert_eq!(*source.asked_transitions.lock(), [10]);
+        // A transition list does not take another player's id for its own.
+        let (c, _) = decked_both(&[(1, 10), (2, 11)], &[], &[(10, &[12]), (11, &[10])]);
+        assert_eq!(ids(&playlist_tracks(&c, TRANSITION_LISTS + 1)), [12]);
+        assert_eq!(ids(&playlist_tracks(&c, TRANSITION_LISTS + 2)), [10]);
+    }
+
+    #[test]
+    fn the_ids_of_the_two_kinds_of_list_never_meet_and_never_take_a_library_list() {
+        let list = |kind, player| DeckList { kind, player };
+        for player in [1_u8, 2, 6, 255] {
+            for kind in DeckKind::ALL {
+                assert_eq!(DeckList::of(list(kind, player).id()), Some(list(kind, player)));
+            }
+            assert_ne!(list(DeckKind::Doubles, player).id(), list(DeckKind::Transitions, player).id());
+        }
+        // The first id of a block is no player's, nor is the one before the first block or after the last.
+        for id in [DOUBLE_LISTS, TRANSITION_LISTS, TRANSITION_LISTS - 1, 0, 1000, u32::MAX] {
+            assert_eq!(DeckList::of(id), None, "{id:#x}");
+        }
+        // The last id of the transitions' block is a player's; the next one is the first of the doubles', which is no player's.
+        assert!(DeckList::of(TRANSITION_LISTS + 255).is_some());
+        assert_eq!(DeckList::of(TRANSITION_LISTS + 256), None);
+        // A library's own list that has such an id is its own list, not one of ours.
+        let mut lib = library();
+        let own = add_playlist(&mut lib, "Mine", &[1]);
+        let mut playlists = (*lib.playlists()).clone();
+        playlists.ids[own] = u64::from(TRANSITION_LISTS + 1);
+        lib.set_playlists(playlists);
+        assert!(IndexCatalog::deck_list(&lib, TRANSITION_LISTS + 1).is_none());
+        assert!(IndexCatalog::deck_list(&lib, TRANSITION_LISTS + 2).is_some());
     }
 
     #[test]

@@ -43,6 +43,14 @@ export type TrackAction =
   | "doubleBack"
   /** Ours: the player the picked partner goes to, as `deck1`, `deck2` or `link3`. */
   | `doubleLoad:${string}`
+  /** Ours: ask the searcher for the ten best tracks to play after the track, as its next track in a mix. */
+  | "transitionPartners"
+  /** Ours: one of those picked, by its track id; the menu then asks which player. */
+  | `transitionPick:${string}`
+  /** Ours: back from the question "which player" to the list of transitions. */
+  | "transitionBack"
+  /** Ours: the player the picked track goes to, as `deck1`, `deck2` or `link3`. */
+  | `transitionLoad:${string}`
   | "autoRelocate"
   | "relocate"
   /** A device track into one of its own library's playlists. */
@@ -164,6 +172,8 @@ export const TRACK_MENU: readonly MenuRow<TrackAction>[] = [
   // Ours too: asks the double-drop searcher; what is under its arrow is filled in by `trackMenuFor`. It has an action of its
   // own, run by the click, which starts the calculation while the menu stays open.
   { label: "Calculate 10 Best Double Possibilities", action: "doublePartners", submenu: true, needs: "track" },
+  // The same question for what follows the track instead of what plays with it.
+  { label: "Calculate 10 Best Transition Possibilities", action: "transitionPartners", submenu: true, needs: "track" },
   {
     label: "Analysis Lock",
     action: null,
@@ -621,9 +631,10 @@ export function enabled<A extends string>(
   context: MenuContext,
 ): boolean {
   // An entry that opens a submenu does nothing itself; what makes it live is
-  // having something under it that is. Ours that has an action of its own
-  // (Calculate 10 Best Double Possibilities) is live by that, since what is
-  // under it is not there until it has been clicked.
+  // having something under it that is. Ours that have an action of their own
+  // (Calculate 10 Best Double Possibilities and Transition Possibilities) are
+  // live by that, since what is under them is not there until they have been
+  // clicked.
   if (entry.items && entry.action === null) return entriesOf(entry.items).some((row) => enabled(row, context));
   if (entry.action === null) return false;
   if (context.readOnly && (WRITES.has(entry.action) || entry.action.startsWith("addToPlaylist:") || entry.action.startsWith("deviceAddToPlaylist:"))) return false;
@@ -666,7 +677,7 @@ export function trackMenuFor(
   // [ASSUME: the capture is over a playlist].
   // In the Explorer, rekordbox draws no Convert Memory Cues to Hot Cues row,
   // over an imported file or a loose one [OBS 7, Winrig 2026-10-08].
-  options: { tagList?: boolean; explorer?: boolean; double?: DoubleMenu } = {},
+  options: { tagList?: boolean; explorer?: boolean; double?: DoubleMenu; transition?: DoubleMenu } = {},
 ): readonly MenuRow<TrackAction>[] {
   const every: MenuRow<TrackAction>[] = [
     { label: "Load track to player 1", action: "loadPlayer1" },
@@ -690,6 +701,9 @@ export function trackMenuFor(
     if (row === SEPARATOR) return row;
     if (row.label === "Load" && decks.length > 0) return { ...row, items: decks };
     if (row.action === "doublePartners") return { ...row, items: doubleRows(options.double ?? { status: "idle" }) };
+    if (row.action === "transitionPartners") {
+      return { ...row, items: doubleRows(options.transition ?? { status: "idle" }, "transition") };
+    }
     if (row.label === "Add To Playlist" && lists.length > 0) return { ...row, items: lists };
     if (row.label === "Export Track" && sticks.length > 0) return { ...row, items: sticks };
     if (row.label === "Remove from Playlist" && options.tagList === true) {
@@ -715,13 +729,13 @@ export interface DoubleMenuPartner {
 
 /** A place the picked partner can be loaded: a deck of this window, or a CDJ on the link. */
 export interface DoubleMenuTarget {
-  /** `deck1`, `deck2` or `link3`: what `doubleLoad:` carries. */
+  /** `deck1`, `deck2` or `link3`: what `doubleLoad:` and `transitionLoad:` carry. */
   token: string;
   label: string;
   tip?: string;
 }
 
-/** What the Calculate 10 Best Double Possibilities entry shows under its arrow. */
+/** What the Calculate 10 Best Double Possibilities entry, and the Transition Possibilities one, shows under its arrow. */
 export type DoubleMenu =
   /** Not asked for yet: the click does that. */
   | { status: "idle" }
@@ -737,12 +751,31 @@ export function doublePartnerName(partner: Pick<DoubleMenuPartner, "title" | "ar
   return partner.artist === "" ? partner.title : `${partner.artist} \u2013 ${partner.title}`;
 }
 
+/** Which of the two questions to the searcher a submenu is for: what plays with the track, or what plays after it. */
+export type PartnerKind = "double" | "transition";
+
+/** The action that asks the searcher, for the entry of `kind`; also the one a failed ask offers again. */
+function askAction(kind: PartnerKind): TrackAction {
+  return kind === "transition" ? "transitionPartners" : "doublePartners";
+}
+
+/** The action of picking the partner `id` from the list of `kind`. */
+function pickAction(kind: PartnerKind, id: string): TrackAction {
+  return kind === "transition" ? `transitionPick:${id}` : `doublePick:${id}`;
+}
+
+/** The action of loading the picked partner into the player `token` names. */
+function loadAction(kind: PartnerKind, token: string): TrackAction {
+  return kind === "transition" ? `transitionLoad:${token}` : `doubleLoad:${token}`;
+}
+
 /**
- * The submenu under Calculate 10 Best Double Possibilities, for what the
+ * The submenu under Calculate 10 Best Double Possibilities (or, for `kind`
+ * "transition", Calculate 10 Best Transition Possibilities), for what the
  * calculation has come to: a hint, a spinner, the reason it failed, the ten
  * partners with their percentage, or the players to load the picked one into.
  */
-export function doubleRows(menu: DoubleMenu): readonly MenuRow<TrackAction>[] {
+export function doubleRows(menu: DoubleMenu, kind: PartnerKind = "double"): readonly MenuRow<TrackAction>[] {
   switch (menu.status) {
     case "idle":
       return [{ label: "Click to calculate (takes a moment)", action: null }];
@@ -752,22 +785,23 @@ export function doubleRows(menu: DoubleMenu): readonly MenuRow<TrackAction>[] {
       return [
         { label: menu.message, action: null },
         SEPARATOR,
-        { label: "Try again", action: "doublePartners", keepOpen: true },
+        { label: "Try again", action: askAction(kind), keepOpen: true },
       ];
     case "list": {
       // Few tracks have a percentage so far, and a column of dashes says nothing:
       // where none of the ten has one, the row shows what the order rests on.
+      // A transition never has one, so its rows always show key and tempo.
       const anyFit = menu.partners.some((partner) => partner.fit !== null);
       const rows: MenuRow<TrackAction>[] = menu.partners.map((partner) => ({
         label: doublePartnerName(partner),
-        action: `doublePick:${partner.id}` as const,
+        action: pickAction(kind, partner.id),
         detail:
           partner.fit !== null ? `${Math.round(partner.fit)}%` : anyFit || partner.facts === "" ? "\u2013" : partner.facts,
         tip: partner.tip,
         keepOpen: true,
       }));
       if (menu.note) rows.push(SEPARATOR, { label: menu.note, action: null, tip: menu.note });
-      return rows.length > 0 ? rows : [{ label: "No partner found", action: null }];
+      return rows.length > 0 ? rows : [{ label: kind === "transition" ? "No transition found" : "No partner found", action: null }];
     }
     case "where":
       return [
@@ -776,12 +810,12 @@ export function doubleRows(menu: DoubleMenu): readonly MenuRow<TrackAction>[] {
         ...(menu.targets.length > 0
           ? menu.targets.map((target): MenuEntry<TrackAction> => ({
               label: target.label,
-              action: `doubleLoad:${target.token}` as const,
+              action: loadAction(kind, target.token),
               ...(target.tip === undefined ? {} : { tip: target.tip }),
             }))
           : [{ label: "No player to load into (open a deck, or turn LINK on)", action: null } satisfies MenuEntry<TrackAction>]),
         SEPARATOR,
-        { label: "Back to the list", action: "doubleBack", keepOpen: true },
+        { label: "Back to the list", action: kind === "transition" ? "transitionBack" : "doubleBack", keepOpen: true },
       ];
     default:
       return [];

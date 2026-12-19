@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DoublePartner, DoublePartners, RowDto } from "@/ipc/types";
 
 const doublePartners = vi.fn<(trackId: string, limit?: number) => Promise<DoublePartners>>();
-vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve({ doublePartners }) }));
+const transitionPartners = vi.fn<(trackId: string, limit?: number) => Promise<DoublePartners>>();
+vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve({ doublePartners, transitionPartners }) }));
 
 import { useDoublePartners, type DoubleDeps, type DoubleState } from "./useDoublePartners";
 
@@ -52,6 +53,7 @@ async function settle() {
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   doublePartners.mockReset();
+  transitionPartners.mockReset();
   onLoadDeck.mockReset();
   onLoadLink.mockReset();
   host = document.createElement("div");
@@ -215,5 +217,88 @@ describe("Calculate 10 Best Double Possibilities", () => {
     act(() => latest.start("10"));
     await settle();
     expect(latest.menu.status === "list" && latest.menu.note).toBe("2 more not in this library · the order may still improve");
+  });
+});
+
+describe("Calculate 10 Best Transition Possibilities", () => {
+  const transitions = (kind: "transition" | "double" = "transition") => deps({ kind });
+
+  it("asks the searcher for the tracks that follow, and never for doubles", async () => {
+    transitionPartners.mockResolvedValue(answer({ partners: [partner("20", null), partner("30", null)] }));
+    render(deps({ kind: "transition" }));
+    act(() => latest.start("10"));
+    expect(latest.menu).toEqual({ status: "loading" });
+    await settle();
+    expect(transitionPartners).toHaveBeenCalledWith("10", 10);
+    expect(doublePartners).not.toHaveBeenCalled();
+    expect(latest.menu.status).toBe("list");
+    if (latest.menu.status !== "list") return;
+    expect(latest.menu.partners.map((p) => [p.id, p.fit, p.facts])).toEqual([["20", null, "5A \u00b7 174"], ["30", null, "5A \u00b7 174"]]);
+    expect(latest.menu.partners[0]?.tip).toContain("score 91");
+    expect(latest.menu.partners[0]?.tip).not.toContain("ear");
+  });
+
+  it("does not complain that a transition has no ear percentage", async () => {
+    transitionPartners.mockResolvedValue(answer({ partners: [partner("20", null), partner("30", null)] }));
+    render(transitions());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.note).toBeUndefined();
+
+    // What else the answer says is said for a transition as for a double.
+    act(() => latest.reset());
+    transitionPartners.mockResolvedValueOnce(answer({ partners: [partner("20", null)], missing: 2, proPending: true }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.note).toBe("2 more not in this library \u00b7 the order may still improve");
+    act(() => latest.reset());
+    transitionPartners.mockResolvedValueOnce(answer({ partners: [], issue: "the seed has no key or BPM" }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu).toEqual({ status: "list", partners: [], note: "the seed has no key or BPM" });
+  });
+
+  it("still asks for doubles when it is not told otherwise, and says nothing about transitions", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(doublePartners).toHaveBeenCalledWith("10", 10);
+    expect(transitionPartners).not.toHaveBeenCalled();
+  });
+
+  it("goes on as the doubles do: which player, loading the picked track, back, and trying again", async () => {
+    transitionPartners.mockRejectedValueOnce({ kind: "notFound", message: "Double Possibilities is not running" });
+    transitionPartners.mockResolvedValueOnce(answer({ partners: [partner("20", null), partner("30", null)] }));
+    render(transitions());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu).toMatchObject({ status: "failed", message: expect.stringContaining("not running") });
+    act(() => latest.start("10"));
+    await settle();
+    expect(transitionPartners).toHaveBeenCalledTimes(2);
+
+    act(() => latest.pick("30"));
+    expect(latest.menu.status === "where" && latest.menu.targets.map((t) => t.token)).toEqual(["deck1", "deck2", "link1", "link3"]);
+    act(() => latest.back());
+    expect(latest.menu.status).toBe("list");
+    act(() => latest.pick("20"));
+    act(() => latest.load("deck2"));
+    expect(onLoadDeck).toHaveBeenCalledWith("b", expect.objectContaining({ id: "20" }));
+    act(() => latest.load("link3"));
+    expect(onLoadLink).toHaveBeenCalledWith(3, "20");
+  });
+
+  it("drops an answer that comes after the menu was closed", async () => {
+    let done: (value: DoublePartners) => void = () => undefined;
+    transitionPartners.mockReturnValue(new Promise((resolve) => { done = resolve; }));
+    render(transitions());
+    act(() => latest.start("10"));
+    act(() => latest.reset());
+    await act(async () => {
+      done(answer());
+      await Promise.resolve();
+    });
+    expect(latest.menu).toEqual({ status: "idle" });
   });
 });

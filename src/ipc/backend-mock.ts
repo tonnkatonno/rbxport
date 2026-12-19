@@ -2490,6 +2490,24 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0 });
         }, 900),
       ),
+    // The same, for the tracks that follow: from the other end of the preview's list, and with no ear's percentage, as the real answer has none.
+    transitionPartners: (trackId, limit) =>
+      new Promise((resolve) =>
+        setTimeout(() => {
+          const partners = all
+            .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
+            .reverse()
+            .slice(0, limit ?? 10)
+            .map((row, index) => ({
+              row,
+              fit: null,
+              score: Math.max(60, 100 - index * 2.5),
+              keyDistance: index % 4 === 0 ? 0 : 1,
+              bpmDiffPct: Math.round((index * 0.21 + 0.1) * 100) / 100,
+            }));
+          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0 });
+        }, 900),
+      ),
     buildNext: () => Promise.reject(new Error("Building a playlist requires the desktop app.")),
     gridAbStatus: () => wait({ enabled: false, tracks: 0 }),
     gridAbList: () => wait([]),

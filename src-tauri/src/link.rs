@@ -364,8 +364,8 @@ impl Source for StateSource {
             .unwrap_or_default()
     }
 
-    /// The players that hold a track of ours, while the double-drop searcher is there to ask: the partner lists of the
-    /// `extras` folder are made for these ([`crate::double_partners`]).
+    /// The players that hold a track of ours, while the double-drop searcher is there to ask: the double and transition lists
+    /// of the `extras` folder are made for these ([`crate::double_partners`]).
     fn partner_decks(&self) -> Vec<(u8, u32)> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
         if !crate::double_partners::listening() {
@@ -376,12 +376,12 @@ impl Source for StateSource {
 
     /// The best double-drop partners of a track, from the searcher; none when it is not running.
     fn double_partners(&self, seed: u32) -> Vec<u32> {
-        let Some(state) = self.0.upgrade() else { return Vec::new() };
-        let Ok(library) = state.library() else { return Vec::new() };
-        if !crate::double_partners::listening() {
-            return Vec::new();
-        }
-        crate::double_partners::partner_ids(&library, seed, 10)
+        self.partners(seed, crate::double_partners::Kind::Double)
+    }
+
+    /// The best tracks to play after a track, from the searcher; none when it is not running.
+    fn transition_partners(&self, seed: u32) -> Vec<u32> {
+        self.partners(seed, crate::double_partners::Kind::Transition)
     }
 
     fn artist_role_names(&self, role: rbl_link::ArtistRole) -> Vec<(u32, String)> {
@@ -442,6 +442,16 @@ fn player_cue_edit(state: &AppState, track: &str, cue: &rbl_db::write::PlayerCue
 }
 
 impl StateSource {
+    /// The ten best tracks the searcher names for `seed` as `kind` says, as ids of this library; none when it is not running.
+    fn partners(&self, seed: u32, kind: crate::double_partners::Kind) -> Vec<u32> {
+        let Some(state) = self.0.upgrade() else { return Vec::new() };
+        let Ok(library) = state.library() else { return Vec::new() };
+        if !crate::double_partners::listening() {
+            return Vec::new();
+        }
+        crate::double_partners::partner_ids(&library, seed, 10, kind)
+    }
+
     /// A write to the history tree for a player, then the histories read
     /// again — with the play counts of `tracks` — and the window told.
     fn history_write<T>(&self, tracks: Vec<String>, edit: impl FnOnce(&mut rbl_db::write::Writer) -> Result<T, rbl_db::DbError>) -> Option<T> {

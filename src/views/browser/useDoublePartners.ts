@@ -1,18 +1,28 @@
 /**
- * What stands behind "Calculate 10 Best Double Possibilities" in the track menu.
+ * What stands behind "Calculate 10 Best Double Possibilities" and "Calculate 10
+ * Best Transition Possibilities" in the track menu.
  *
  * Fork only. The entry asks the double-drop searcher, which runs next to this
- * program, for the tracks that fit the one right-clicked as a double drop; the
- * menu shows a spinner while it works and then the ten best with their ear's
- * percentage. Picking one asks which player it goes to: a deck of this window,
- * or a CDJ on the link. The phases are kept here and handed to the menu as
- * data (`DoubleMenu`), so the menu itself stays a list of rows.
+ * program, for the tracks that fit the one right-clicked as a double drop, or
+ * (`kind` "transition") for the ones that fit best after it; the menu shows a
+ * spinner while it works and then the ten best, with their ear's percentage
+ * where there is one. Picking one asks which player it goes to: a deck of this
+ * window, or a CDJ on the link. The phases are kept here and handed to the menu
+ * as data (`DoubleMenu`), so the menu itself stays a list of rows. Each entry
+ * has a hook of its own, so one can be open on its list while the other has
+ * not been asked.
  */
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import { getBackend } from "@/ipc/client";
 import type { DeckId, DoublePartner, DoublePartners, RowDto } from "@/ipc/types";
-import { doublePartnerName, type DoubleMenu, type DoubleMenuPartner, type DoubleMenuTarget } from "@/lib/contextMenus";
+import {
+  doublePartnerName,
+  type DoubleMenu,
+  type DoubleMenuPartner,
+  type DoubleMenuTarget,
+  type PartnerKind,
+} from "@/lib/contextMenus";
 import { errorMessage } from "@/lib/errorMessage";
 import { formatBpm } from "@/lib/format";
 import { useEventCallback } from "@/store/useEventCallback";
@@ -36,6 +46,8 @@ export interface DoubleLinkPlayer {
 }
 
 export interface DoubleDeps {
+  /** Which question the entry asks: doubles unless this says "transition". */
+  kind?: PartnerKind;
   /** How many decks the layout draws; the menu offers those and no others. */
   decks: number;
   /** The CDJs on the link. */
@@ -59,7 +71,7 @@ export interface DoubleState {
   reset: () => void;
 }
 
-export function useDoublePartners({ decks, links, onLoadDeck, onLoadLink }: DoubleDeps): DoubleState {
+export function useDoublePartners({ kind = "double", decks, links, onLoadDeck, onLoadLink }: DoubleDeps): DoubleState {
   const phaseRef = useRef<Phase>({ at: "idle" });
   const [phase, setPhase] = useState<Phase>(phaseRef.current);
   /** Which ask an answer belongs to: one that comes after the menu closed is dropped. */
@@ -84,14 +96,15 @@ export function useDoublePartners({ decks, links, onLoadDeck, onLoadLink }: Doub
       void (async () => {
         try {
           const backend = await getBackend();
-          const result = await backend.doublePartners(seed, COUNT);
+          const result =
+            kind === "transition" ? await backend.transitionPartners(seed, COUNT) : await backend.doublePartners(seed, COUNT);
           if (ticket.current === mine) put({ at: "list", result });
         } catch (error) {
           if (ticket.current === mine) put({ at: "failed", message: errorMessage(error) });
         }
       })();
     },
-    [put],
+    [put, kind],
   );
 
   const pick = useCallback(
@@ -127,12 +140,12 @@ export function useDoublePartners({ decks, links, onLoadDeck, onLoadLink }: Doub
     put({ at: "idle" });
   }, [put]);
 
-  const menu = useMemo<DoubleMenu>(() => menuOf(phase, decks, links), [phase, decks, links]);
+  const menu = useMemo<DoubleMenu>(() => menuOf(phase, decks, links, kind), [phase, decks, links, kind]);
   return { menu, start, pick, back, load, reset };
 }
 
 /** The submenu's data for a phase. */
-function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[]): DoubleMenu {
+function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[], kind: PartnerKind): DoubleMenu {
   switch (phase.at) {
     case "idle":
       return { status: "idle" };
@@ -141,7 +154,7 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[])
     case "failed":
       return { status: "failed", message: phase.message };
     case "list": {
-      const note = noteOf(phase.result);
+      const note = noteOf(phase.result, kind);
       return { status: "list", partners: phase.result.partners.map(partnerOf), ...(note ? { note } : {}) };
     }
     case "where": {
@@ -155,11 +168,12 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[])
 }
 
 /** What else the answer says: why there is nothing, or what the list leaves out. */
-function noteOf(result: DoublePartners): string | undefined {
+function noteOf(result: DoublePartners, kind: PartnerKind): string | undefined {
   if (result.issue) return result.issue;
   const notes: string[] = [];
-  // Only a few hundred tracks have been measured, so most lists come without a percentage.
-  if (result.partners.length > 0 && result.partners.every((partner) => partner.fit === null)) {
+  // Only a few hundred tracks have been measured, so most lists of doubles come without a percentage. A transition has
+  // none by nature, and a note that says it is missing would be a complaint about nothing.
+  if (kind === "double" && result.partners.length > 0 && result.partners.every((partner) => partner.fit === null)) {
     notes.push("No ear percentage yet: ordered by key, tempo and energy");
   }
   if (result.missing > 0) notes.push(`${result.missing} more not in this library`);

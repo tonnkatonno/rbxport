@@ -231,7 +231,7 @@ export interface DoublePartner {
   bpmDiffPct: number | null;
 }
 
-/** The best double-drop partners of a track (Calculate 10 Best Double Possibilities). */
+/** The best double-drop partners of a track (Calculate 10 Best Double Possibilities), or the best tracks to follow it (Calculate 10 Best Transition Possibilities). */
 export interface DoublePartners {
   seed: string;
   /** Best first. */
@@ -1119,6 +1119,13 @@ export interface Backend {
    * best, best first. Fails, saying so, when the searcher is not running.
    */
   doublePartners(trackId: string, limit?: number): Promise<DoublePartners>;
+  /**
+   * The best tracks to play after a track, from the same searcher: the ones
+   * that fit it best as the next track of a mix, best first. The answer has
+   * the shape of `doublePartners`, with no ear's percentage (`fit` is null),
+   * since that one rates two drops sounding together.
+   */
+  transitionPartners(trackId: string, limit?: number): Promise<DoublePartners>;
   /**
    * Builds a chain of tracks after `seed` (the playlist's last track when
    * null): the i-th fits the one before it as the i-th letter of `pattern`

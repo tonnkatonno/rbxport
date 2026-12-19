@@ -1836,6 +1836,18 @@ export const TrackTable = memo(function TrackTable({
     onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),
     onLoadLink: (player, trackId) => onLoadOnLink?.(player, trackId),
   });
+  /**
+   * Calculate 10 Best Transition Possibilities: the same steps for the tracks
+   * that fit best after the one right-clicked. Its own state, so the two
+   * entries do not share a list.
+   */
+  const transition = useDoublePartners({
+    kind: "transition",
+    decks: players,
+    links: linkPlayers ?? NO_LINK_PLAYERS,
+    onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),
+    onLoadLink: (player, trackId) => onLoadOnLink?.(player, trackId),
+  });
 
   const openTrackMenu = useCallback(
     (index: number, row: RowDto, at: { x: number; y: number }) => {
@@ -2444,6 +2456,7 @@ export const TrackTable = memo(function TrackTable({
             tagList: spec.source.kind === "tagList",
             explorer: spec.source.kind === "folder",
             double: double.menu,
+            transition: transition.menu,
           })}
           title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
           label="Track"
@@ -2474,12 +2487,27 @@ export const TrackTable = memo(function TrackTable({
               double.load(action.slice("doubleLoad:".length));
               return;
             }
+            // The transition entry is the same, for what follows the track.
+            if (action.startsWith("transitionPick:")) {
+              transition.pick(action.slice("transitionPick:".length));
+              return;
+            }
+            if (action.startsWith("transitionLoad:")) {
+              transition.load(action.slice("transitionLoad:".length));
+              return;
+            }
             switch (action) {
               case "doublePartners":
                 double.start(trackMenu.row.id);
                 break;
               case "doubleBack":
                 double.back();
+                break;
+              case "transitionPartners":
+                transition.start(trackMenu.row.id);
+                break;
+              case "transitionBack":
+                transition.back();
                 break;
               case "importToCollection":
                 runCommand("importToCollection", { scope: listScope });
@@ -2546,6 +2574,7 @@ export const TrackTable = memo(function TrackTable({
           onClose={() => {
             setTrackMenu(null);
             double.reset();
+            transition.reset();
           }}
         />
       ) : null}

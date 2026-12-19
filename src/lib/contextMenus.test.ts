@@ -39,6 +39,7 @@ describe("TRACK_MENU", () => {
       "Generate Stems",
       "Remove Stems",
       "Calculate 10 Best Double Possibilities",
+      "Calculate 10 Best Transition Possibilities",
       "Analysis Lock",
       "Add To Playlist",
       "Add To Tag List",
@@ -68,6 +69,7 @@ describe("TRACK_MENU", () => {
     expect(arrows).toEqual([
       "Load",
       "Calculate 10 Best Double Possibilities",
+      "Calculate 10 Best Transition Possibilities",
       "Analysis Lock",
       "Add To Playlist",
       "Track Type",
@@ -194,6 +196,67 @@ describe("Calculate 10 Best Double Possibilities", () => {
     const loading = entry(trackMenuFor(2, [], [], { double: { status: "loading" } }));
     expect(loading?.items).toEqual(doubleRows({ status: "loading" }));
     expect(entry(trackMenuFor(2))?.items).toEqual(doubleRows({ status: "idle" }));
+  });
+});
+
+describe("Calculate 10 Best Transition Possibilities", () => {
+  const partner = (id: string, facts = "5A \u00b7 174"): DoubleMenuPartner => ({
+    id, title: `Title ${id}`, artist: `Artist ${id}`, fit: null, facts, tip: `tip ${id}`,
+  });
+  const entry = (rows: readonly MenuRow<string>[]) =>
+    entriesOf(rows).find((e) => e.label === "Calculate 10 Best Transition Possibilities");
+  const doubleEntry = (rows: readonly MenuRow<string>[]) =>
+    entriesOf(rows).find((e) => e.label === "Calculate 10 Best Double Possibilities");
+  const labels = (rows: readonly MenuRow<string>[]) => rows.map((row) => (row === SEPARATOR ? row : row.label));
+
+  it("sits under the double entry, live by its own action, whatever is under its arrow yet", () => {
+    const rows = entriesOf(trackMenuFor(2)).map((e) => e.label);
+    expect(rows.indexOf("Calculate 10 Best Transition Possibilities")).toBe(rows.indexOf("Calculate 10 Best Double Possibilities") + 1);
+    const row = entry(trackMenuFor(2));
+    expect(row?.action).toBe("transitionPartners");
+    expect(row?.submenu).toBe(true);
+    expect(enabled(row ?? { label: "", action: null }, OPEN)).toBe(true);
+    expect(entriesOf(row?.items ?? []).every((child) => child.action === null)).toBe(true);
+    // A file the library does not hold has no id for the searcher to know, here as for the doubles.
+    expect(enabled(row ?? { label: "", action: null }, { ...OPEN, loose: true })).toBe(false);
+    expect(enabled(row ?? { label: "", action: null }, { ...OPEN, readOnly: true })).toBe(true);
+  });
+
+  it("carries actions of its own, so a click never lands on the doubles' list", () => {
+    const rows = doubleRows({
+      status: "where",
+      partner: partner("7"),
+      targets: [{ token: "deck1", label: "Player 1 (this window)" }, { token: "link3", label: "CDJ 3 (LINK)" }],
+    }, "transition");
+    expect(entriesOf(rows).filter((e) => e.action !== null).map((e) => e.action)).toEqual([
+      "transitionLoad:deck1", "transitionLoad:link3", "transitionBack",
+    ]);
+    const list = doubleRows({ status: "list", partners: [partner("7"), partner("9")] }, "transition");
+    expect(entriesOf(list).map((e) => [e.action, e.keepOpen])).toEqual([["transitionPick:7", true], ["transitionPick:9", true]]);
+    const failed = doubleRows({ status: "failed", message: "Double Possibilities is not running" }, "transition");
+    expect(entriesOf(failed).at(-1)).toMatchObject({ label: "Try again", action: "transitionPartners", keepOpen: true });
+    // The doubles' rows are what they were without the argument.
+    expect(doubleRows({ status: "list", partners: [partner("7")] })).toEqual(doubleRows({ status: "list", partners: [partner("7")] }, "double"));
+    expect(entriesOf(doubleRows({ status: "list", partners: [partner("7")] })).map((e) => e.action)).toEqual(["doublePick:7"]);
+  });
+
+  it("shows key and tempo on every row, since a transition has no percentage, and a dash only where there is neither", () => {
+    const rows = doubleRows({ status: "list", partners: [partner("7"), partner("9", "")] }, "transition");
+    expect(entriesOf(rows).map((e) => e.detail)).toEqual(["5A \u00b7 174", "\u2013"]);
+  });
+
+  it("says so in its own words when nothing fits", () => {
+    expect(doubleRows({ status: "list", partners: [] }, "transition")).toEqual([{ label: "No transition found", action: null }]);
+    expect(labels(doubleRows({ status: "list", partners: [], note: "the seed has no key or BPM" }, "transition"))).toEqual([
+      SEPARATOR, "the seed has no key or BPM",
+    ]);
+  });
+
+  it("is filled in by trackMenuFor from its own state, apart from the doubles'", () => {
+    const rows = trackMenuFor(2, [], [], { transition: { status: "loading" }, double: { status: "list", partners: [partner("7")] } });
+    expect(entry(rows)?.items).toEqual(doubleRows({ status: "loading" }, "transition"));
+    expect(doubleEntry(rows)?.items).toEqual(doubleRows({ status: "list", partners: [partner("7")] }));
+    expect(entry(trackMenuFor(2))?.items).toEqual(doubleRows({ status: "idle" }, "transition"));
   });
 });
 
@@ -489,7 +552,9 @@ describe("the Explorer's track menu, against rekordbox's", () => {
   // on a file outside the collection has not been observed [UNKNOWN].
   const EVERY_VIEW = ["Load", "Get Info from iTunes", "Auto Load Hot Cue", "Track information"];
   // Rows rekordbox does not have at all.
-  const OURS = ["Generate Stems", "Remove Stems", "Calculate 10 Best Double Possibilities"];
+  const OURS = [
+    "Generate Stems", "Remove Stems", "Calculate 10 Best Double Possibilities", "Calculate 10 Best Transition Possibilities",
+  ];
   const LOOSE_UNOBSERVED = ["Add To Tag List", "Reload Tag", "Export Track", "Reset DJ Play Count", "Show information"];
 
   const rows = trackMenuFor(2, [{ id: "p1", name: "Warm Up" }], [{ id: "/Volumes/USB", name: "USB" }], { explorer: true });

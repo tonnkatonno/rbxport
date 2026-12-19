@@ -656,6 +656,7 @@ pub fn run() {
             preferences::open_preferences,
             sync_window::open_sync_window,
             double_partners::double_partners,
+            double_partners::transition_partners,
             next_window::open_next_window,
             next_window::suggest_next,
             next_window::build_next,

@@ -1,12 +1,16 @@
-//! Calculate 10 Best Double Possibilities: the track menu's question to the double-drop searcher.
+//! Calculate 10 Best Double Possibilities and Calculate 10 Best Transition Possibilities: the track menu's questions to the
+//! double-drop searcher.
 //!
 //! Fork only (not proposed for the core project). The searcher is the sister program that runs next to this one; it knows
 //! which tracks of the library fit a given track as a double drop (key, BPM, energy, the pairs real sets played, and the
-//! ear's percentage). The track menu asks it through [`double_partners`] and shows what comes back. The tracks are looked up
-//! in this library: a partner the library does not hold cannot be loaded onto a player, so it is counted and left out.
+//! ear's percentage), and which fit best after it as the next track of a mix (the same gate, in its transition mode, with no
+//! ear's percentage: that one is for two drops sounding together). The track menu asks it through [`double_partners`] and
+//! [`transition_partners`] and shows what comes back. The tracks are looked up in this library: a partner the library does not
+//! hold cannot be loaded onto a player, so it is counted and left out.
 //!
-//! A player asks the same question through [`partner_ids`]: the `extras` folder of the player's PLAYLIST menu starts with a list
-//! for each deck that holds a track of ours (`rbl_link`'s catalog), and the list is the answer, cut to the ten the player shows.
+//! A player asks the same questions through [`partner_ids`]: the `extras` folder of the player's PLAYLIST menu starts with two
+//! lists for each deck that holds a track of ours, one of doubles and one of transitions (`rbl_link`'s catalog), and each list
+//! is the answer, cut to the ten the player shows.
 //!
 //! The searcher is reached over the loopback with plain HTTP/1.0, written out below. It is one request to one program on
 //! this computer; an HTTP client for it would be a dependency for the sake of a few lines.
@@ -49,6 +53,35 @@ const MAX_LIMIT: u32 = 50;
 /// More than any answer to this question is; a program that sends more is not the searcher.
 const MAX_REPLY: u64 = 4 * 1024 * 1024;
 
+/// What the searcher is asked about a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Which tracks fit it as a double drop, played together with it.
+    Double,
+    /// Which tracks fit best after it, as the next track of a mix.
+    Transition,
+}
+
+impl Kind {
+    /// The body of the request for `seed`. A double is what the searcher answers by default, so that request stays as short as it
+    /// always was; a transition says so, and asks for the database order (the one its own NEXT list has), since the ear's
+    /// percentage rates two drops sounding together and means nothing for a track that follows.
+    fn request(self, seed: &str, limit: u32) -> Value {
+        match self {
+            Self::Double => json!({ "seed_id": seed, "limit": limit }),
+            Self::Transition => json!({ "seed_id": seed, "limit": limit, "mode": "transition", "sort": "db" }),
+        }
+    }
+
+    /// What the work is called in the log when it goes wrong.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Double => "double_partners",
+            Self::Transition => "transition_partners",
+        }
+    }
+}
+
 /// One track the searcher names for a seed, as this library holds it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,24 +120,43 @@ pub async fn double_partners(
     track_id: String,
     limit: Option<u32>,
 ) -> AppResult<DoublePartners> {
+    partners(&state, track_id, limit, Kind::Double).await
+}
+
+/// The best tracks to play after a track, from the searcher: Calculate 10 Best Transition Possibilities.
+#[tauri::command]
+pub async fn transition_partners(
+    state: State<'_, Arc<AppState>>,
+    track_id: String,
+    limit: Option<u32>,
+) -> AppResult<DoublePartners> {
+    partners(&state, track_id, limit, Kind::Transition).await
+}
+
+async fn partners(
+    state: &State<'_, Arc<AppState>>,
+    track_id: String,
+    limit: Option<u32>,
+    kind: Kind,
+) -> AppResult<DoublePartners> {
     let library = state.library()?;
     let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    blocking("double_partners", move || find(&library, &address(), &track_id, limit)).await
+    blocking(kind.command(), move || find(&library, &address(), &track_id, limit, kind)).await
 }
 
 /// The ids of the best partners of `seed` for a player's list: the library's own, best first, at most `limit`.
 ///
 /// A player cannot be told why there is nothing to show, so a searcher that is not running, or cannot say, gives an empty
 /// list and a line in the log.
-pub fn partner_ids(library: &Library, seed: u32, limit: u32) -> Vec<u32> {
-    partner_ids_at(library, &address(), seed, limit)
+pub fn partner_ids(library: &Library, seed: u32, limit: u32, kind: Kind) -> Vec<u32> {
+    partner_ids_at(library, &address(), seed, limit, kind)
 }
 
-fn partner_ids_at(library: &Library, address: &str, seed: u32, limit: u32) -> Vec<u32> {
-    match find_within(library, address, &seed.to_string(), limit, FOR_A_PLAYER) {
+fn partner_ids_at(library: &Library, address: &str, seed: u32, limit: u32, kind: Kind) -> Vec<u32> {
+    match find_within(library, address, &seed.to_string(), limit, kind, FOR_A_PLAYER) {
         Ok(found) => found.partners.iter().filter_map(|partner| partner.row.id.parse().ok()).collect(),
         Err(error) => {
-            tracing::warn!(seed, error = %error.message, "the partner search could not answer a player");
+            tracing::warn!(seed, ?kind, error = %error.message, "the partner search could not answer a player");
             Vec::new()
         }
     }
@@ -129,21 +181,36 @@ fn address() -> String {
 }
 
 /// Asks the searcher at `address` for the best partners of `seed` and keeps the `limit` best that this library holds.
-fn find(library: &Library, address: &str, seed: &str, limit: u32) -> AppResult<DoublePartners> {
-    find_within(library, address, seed, limit, FOR_THE_MENU)
+fn find(library: &Library, address: &str, seed: &str, limit: u32, kind: Kind) -> AppResult<DoublePartners> {
+    find_within(library, address, seed, limit, kind, FOR_THE_MENU)
 }
 
 /// [`find`], waiting as long as `patience` says.
-fn find_within(library: &Library, address: &str, seed: &str, limit: u32, patience: Patience) -> AppResult<DoublePartners> {
+fn find_within(
+    library: &Library,
+    address: &str,
+    seed: &str,
+    limit: u32,
+    kind: Kind,
+    patience: Patience,
+) -> AppResult<DoublePartners> {
     if library.row_of(seed).is_none() {
         return Err(AppError::new(ErrorKind::NotFound, "That track is not in the library."));
     }
     // Asked for more than shown: a track the searcher names and this library lacks must not leave the list short.
     let asked = limit.saturating_mul(2).min(MAX_LIMIT);
-    let (status, body) = post_json(address, ROUTE, &json!({ "seed_id": seed, "limit": asked }), patience)?;
+    let (status, body) = post_json(address, ROUTE, &kind.request(seed, asked), patience)?;
     let reply: Value = serde_json::from_slice(&body).map_err(|_| unreadable())?;
     if status != 200 {
         return Err(refusal(status, &reply));
+    }
+    // A searcher from before the transition mode takes the request and answers it with doubles: those must not pass for
+    // transitions. Every searcher that has the mode says which one it answered in.
+    if kind == Kind::Transition && reply.get("mode").and_then(Value::as_str) != Some("transition") {
+        return Err(AppError::new(
+            ErrorKind::NotFound,
+            "This version of Double Possibilities cannot look for transitions yet. Update it and try again.",
+        ));
     }
     let mut found = partners_from_reply(library, seed, &reply);
     found.partners.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
@@ -337,7 +404,7 @@ mod tests {
         })
         .to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 2).unwrap();
+        let found = find(&library(), &address, "10", 2, Kind::Double).unwrap();
         let request = request.join().unwrap();
 
         assert!(request.starts_with("POST /suggest/partners HTTP/1.0\r\n"), "{request}");
@@ -378,7 +445,7 @@ mod tests {
         })
         .to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 10).unwrap();
+        let found = find(&library(), &address, "10", 10, Kind::Double).unwrap();
         request.join().unwrap();
 
         assert_eq!(found.partners.len(), 2);
@@ -396,7 +463,7 @@ mod tests {
     fn what_the_searcher_says_is_there_to_offer_is_passed_on() {
         let body = json!({ "candidates": [], "issue": "the seed has no key or BPM" }).to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let found = find(&library(), &address, "10", 10).unwrap();
+        let found = find(&library(), &address, "10", 10, Kind::Double).unwrap();
         request.join().unwrap();
         assert!(found.partners.is_empty());
         assert_eq!(found.issue.as_deref(), Some("the seed has no key or BPM"));
@@ -406,7 +473,7 @@ mod tests {
     fn a_searcher_that_is_not_running_is_said_plainly() {
         // A port that was free a moment ago and has nobody on it now.
         let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let error = find(&library(), &address, "10", 10).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("not running") && error.message.contains(&address), "{}", error.message);
     }
@@ -415,7 +482,7 @@ mod tests {
     fn a_refusal_carries_the_searchers_own_reason() {
         let body = json!({ "detail": "the seed is not in the loaded library" }).to_string();
         let (address, request) = searcher(http("404 Not Found", &body));
-        let error = find(&library(), &address, "10", 10).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double).unwrap_err();
         request.join().unwrap();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("the seed is not in the loaded library"), "{}", error.message);
@@ -424,7 +491,7 @@ mod tests {
     #[test]
     fn a_searcher_without_the_route_is_told_apart_from_a_track_it_does_not_know() {
         let (address, request) = searcher(http("404 Not Found", &json!({ "detail": "Not Found" }).to_string()));
-        let error = find(&library(), &address, "10", 10).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double).unwrap_err();
         request.join().unwrap();
         assert!(error.message.contains("cannot look for partners yet"), "{}", error.message);
     }
@@ -432,7 +499,7 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_json_is_unreadable_not_a_crash() {
         let (address, request) = searcher(http("200 OK", "<html>not what was asked</html>"));
-        let error = find(&library(), &address, "10", 10).unwrap_err();
+        let error = find(&library(), &address, "10", 10, Kind::Double).unwrap_err();
         request.join().unwrap();
         assert_eq!(error.kind, ErrorKind::Malformed);
     }
@@ -440,7 +507,7 @@ mod tests {
     #[test]
     fn a_track_the_library_does_not_hold_is_refused_before_anything_is_asked() {
         // No searcher at this address: had it been asked, the error would say it is not running.
-        let error = find(&library(), "127.0.0.1:1", "12345", 10).unwrap_err();
+        let error = find(&library(), "127.0.0.1:1", "12345", 10, Kind::Double).unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound);
         assert!(error.message.contains("not in the library"), "{}", error.message);
     }
@@ -449,7 +516,7 @@ mod tests {
     fn a_player_is_given_the_library_ids_in_the_searchers_order() {
         let body = json!({ "candidates": [{ "id": "30" }, { "id": "999" }, { "id": "20" }, { "id": "10" }, { "id": "40" }] }).to_string();
         let (address, request) = searcher(http("200 OK", &body));
-        let ids = partner_ids_at(&library(), &address, 10, 3);
+        let ids = partner_ids_at(&library(), &address, 10, 3, Kind::Double);
         request.join().unwrap();
         assert_eq!(ids, [30, 20, 40], "the searcher's order, the track the library lacks and the seed itself left out");
     }
@@ -458,13 +525,84 @@ mod tests {
     fn a_player_is_given_nothing_when_the_searcher_cannot_say() {
         // Nothing listens there.
         let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        assert_eq!(partner_ids_at(&library(), &address, 10, 10), Vec::<u32>::new());
+        assert_eq!(partner_ids_at(&library(), &address, 10, 10, Kind::Double), Vec::<u32>::new());
         // A searcher that answers with something else.
         let (address, request) = searcher(http("200 OK", "<html>no</html>"));
-        assert_eq!(partner_ids_at(&library(), &address, 10, 10), Vec::<u32>::new());
+        assert_eq!(partner_ids_at(&library(), &address, 10, 10, Kind::Double), Vec::<u32>::new());
         request.join().unwrap();
         // A track the library does not hold is not asked about at all.
-        assert_eq!(partner_ids_at(&library(), "127.0.0.1:1", 12345, 10), Vec::<u32>::new());
+        assert_eq!(partner_ids_at(&library(), "127.0.0.1:1", 12345, 10, Kind::Double), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn transitions_are_asked_for_in_the_searchers_transition_mode_and_its_database_order() {
+        let body = json!({
+            "seed": { "id": "10" },
+            "mode": "transition",
+            "candidates": [
+                { "id": "30", "score": 100.0, "key_distance": 0.0, "bpm_diff_pct": 0.0, "transition_type": "SAME" },
+                { "id": "999", "score": 100.0 },
+                { "id": "20", "score": 93.9, "key_distance": 1.0, "bpm_diff_pct": 0.57 },
+                { "id": "10", "score": 90.0 },
+            ],
+            "pro_pending": false,
+        })
+        .to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let found = find(&library(), &address, "10", 2, Kind::Transition).unwrap();
+        let request = request.join().unwrap();
+
+        assert!(request.starts_with("POST /suggest/partners HTTP/1.0\r\n"), "{request}");
+        let sent: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            sent,
+            json!({ "seed_id": "10", "limit": 4, "mode": "transition", "sort": "db" }),
+            "the transition mode, in the order of the searcher's own NEXT list, and more than shown, as for a double"
+        );
+
+        let titles: Vec<&str> = found.partners.iter().map(|p| p.row.title.as_str()).collect();
+        assert_eq!(titles, ["Second", "First"], "the searcher's order, the unknown track and the seed itself left out");
+        assert_eq!(found.partners[0].fit, None, "a transition has no ear's percentage");
+        assert_eq!(found.partners[0].score, 100.0);
+        assert_eq!(found.partners[1].key_distance, Some(1.0));
+        assert_eq!(found.partners[1].bpm_diff_pct, Some(0.57));
+        assert_eq!(found.missing, 1);
+    }
+
+    #[test]
+    fn a_searcher_that_answers_a_transition_with_doubles_is_not_believed() {
+        // One from before the transition mode: it takes the request and answers in its default mode.
+        let body = json!({ "mode": "double", "candidates": [{ "id": "20", "fit": 70.0 }] }).to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let error = find(&library(), &address, "10", 10, Kind::Transition).unwrap_err();
+        request.join().unwrap();
+        assert_eq!(error.kind, ErrorKind::NotFound);
+        assert!(error.message.contains("cannot look for transitions yet"), "{}", error.message);
+
+        // One that does not say which mode it answered in is no better.
+        let (address, request) = searcher(http("200 OK", &json!({ "candidates": [{ "id": "20" }] }).to_string()));
+        let error = find(&library(), &address, "10", 10, Kind::Transition).unwrap_err();
+        request.join().unwrap();
+        assert!(error.message.contains("cannot look for transitions yet"), "{}", error.message);
+    }
+
+    #[test]
+    fn a_player_is_given_the_transitions_in_the_searchers_order() {
+        let body = json!({
+            "mode": "transition",
+            "candidates": [{ "id": "40" }, { "id": "999" }, { "id": "20" }, { "id": "10" }, { "id": "30" }],
+        })
+        .to_string();
+        let (address, request) = searcher(http("200 OK", &body));
+        let ids = partner_ids_at(&library(), &address, 10, 2, Kind::Transition);
+        let request = request.join().unwrap();
+        assert!(request.contains("\"mode\":\"transition\""), "{request}");
+        assert_eq!(ids, [40, 20], "the searcher's order, cut to what the player shows");
+
+        // A searcher that answered with doubles gives a player nothing, not the wrong list.
+        let (address, request) = searcher(http("200 OK", &json!({ "mode": "double", "candidates": [{ "id": "20" }] }).to_string()));
+        assert_eq!(partner_ids_at(&library(), &address, 10, 10, Kind::Transition), Vec::<u32>::new());
+        request.join().unwrap();
     }
 
     #[test]
@@ -484,7 +622,7 @@ mod tests {
         let chunked = format!("{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n", first.len(), second.len());
         let reply = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunked}").into_bytes();
         let (address, request) = searcher(reply);
-        let found = find(&library(), &address, "10", 10).unwrap();
+        let found = find(&library(), &address, "10", 10, Kind::Double).unwrap();
         request.join().unwrap();
         assert_eq!(found.partners.len(), 1);
         assert_eq!(found.partners[0].fit, Some(70.0));
