@@ -977,6 +977,58 @@ mod tests {
         assert!(analyse_and_save(&state, &fresh, &share, &track_id(0), rbl_analysis::AnalysisPreset::Rbxport, &key_only, &editor, None).is_err());
     }
 
+    /// The local API's analysis route (`POST /v1/tracks/analyze`): the Analysis Setting dialog's choices come from the request, the tracks are
+    /// analysed one after the other, the answer says what was found, and a track that cannot be analysed stops the run and is named.
+    #[test]
+    fn the_local_api_analyses_tracks_with_the_dialogs_choices_and_answers_what_it_found() {
+        use rbl_db::fixture::track_id;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, location) = unanalysed_click_track(dir.path());
+        let share = location.share_root.clone();
+        let app = tauri::test::mock_app();
+        let state = Arc::new(state);
+        tauri::Manager::manage(&app, Arc::clone(&state));
+        tauri::Manager::manage(&app, Arc::new(crate::grid::GridEditor::at(&dir.path().join("editor"))));
+        let (first, second) = (track_id(0), track_id(1));
+        write_click_wav(&dir.path().join("click.wav"), 20, 60.0 / 174.0);           // a drum and bass tempo, inside the default range
+        let ask = |body: serde_json::Value, write: bool| crate::local_api::analyze_tracks(app.handle(), &state, body.to_string().as_bytes(), write);
+
+        // The defaults are the searcher's button: RBXport mode, high precision, 128 to 255 BPM, no key.
+        let (status, reply) = ask(json!({ "tracks": [first] }), true);
+        assert_eq!(status, 200, "{reply}");
+        let done = &reply["analysed"][0];
+        assert_eq!(done["id"], json!(first));
+        let bpm = done["bpm_x100"].as_u64().unwrap();
+        assert!((17_300..=17_500).contains(&bpm), "a 174 BPM click track, got {bpm}");
+        assert!(done["beats"].as_u64().unwrap() > 20);
+        let dat = rbl_anlz::resolve(&share, done["analysis_path"].as_str().unwrap());
+        assert!(rbl_anlz::Anlz::read(&dat).is_ok(), "the analysis files are in the share tree");
+
+        // Its own choices go to the analysis: a range the dialog would refuse is refused here too, and the other precision and range still analyse.
+        let (status, reply) = ask(json!({ "tracks": [first], "min_bpm": 200, "max_bpm": 150 }), true);
+        assert_eq!(status, 400, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("BPM range"), "{reply}");
+        assert_eq!(reply["analysed"], json!([]));
+        let (status, reply) = ask(json!({ "tracks": [first], "min_bpm": 70, "max_bpm": 180, "high_precision": false }), true);
+        assert_eq!(status, 200, "{reply}");
+        let bpm = reply["analysed"][0]["bpm_x100"].as_u64().unwrap();
+        assert!((17_300..=17_500).contains(&bpm), "still 174 BPM over 70 to 180, got {bpm}");
+        assert_eq!(state.library().unwrap().row_of_id(first.parse().unwrap()).map(|_| ()), Some(()), "the index was reloaded and still has the track");
+
+        // A track whose audio file is not there stops the run and is named; what was done before it is reported.
+        let (status, reply) = ask(json!({ "tracks": [first, second] }), true);
+        assert!((400..=409).contains(&status), "{status}: {reply}");
+        assert_eq!(reply["track"], json!(second));
+        assert_eq!(reply["analysed"].as_array().unwrap().len(), 1, "{reply}");
+        assert!(reply["error"].as_str().unwrap().len() > 3, "the answer says why: {reply}");
+
+        // Writes off and an unknown track are refused before anything is decoded.
+        assert_eq!(ask(json!({ "tracks": [first] }), false).0, 403);
+        assert_eq!(ask(json!({ "tracks": ["4000000000"] }), true).0, 404);
+    }
+
     /// #156: a file longer than what is held for the tempo still gets a
     /// waveform and a grid to its end, the same waveform it gets when it
     /// is held whole.

@@ -38,6 +38,11 @@
 //!   1 to 8 edits applied in order to the whole grid, each one the GRID panel's own edit (so its Undo takes them back). Answers the grid's
 //!   tempo and beat count after the last one. A locked track or a grid the edit does not fit is refused (409).
 //! - `POST /v1/tracks/import` with `{"path": "D:/.../file.flac"}`: adds one audio file to the library (or finds it there) and answers its id.
+//! - `POST /v1/tracks/analyze` with `{"tracks": ["123", "456"]}` (`analyze`), 1 to 8 tracks: analyses them again, one after the other, with the
+//!   Analysis Setting dialog's own choices, and answers once all are done. Optional: `"mode"` (`"rbxport"` or `"rekordbox"`), `"bpm_grid"`
+//!   (true), `"key"` (false), `"high_precision"` (true), `"min_bpm"` (128), `"max_bpm"` (255): RBXport mode with a high precision BPM / Grid
+//!   pass over 128 to 255 BPM and no key, unless told otherwise. The results replace the tracks' analysis files and the BPM on their rows, as the
+//!   dialog's do, and the index is reloaded once at the end (`library:changed`); a locked track, or rekordbox running, is refused (409) and what was done before it is reported.
 //! - `GET  /v1/tracks/{id}/cues`: the track cues (memory and hot, hot ones with their letter).
 //! - `POST /v1/tracks/{id}/hotcues` with `{"cues": [{"slot": "B", "ms": 88275}, ...]}`, slots A to H: adds hot cues. A slot that is
 //!   already taken is skipped and reported, never replaced.
@@ -67,7 +72,7 @@ pub const WRITE_ENV: &str = "RBXPORT_API_WRITE";
 pub const TOKEN_FILE_ENV: &str = "RBXPORT_API_TOKEN_FILE";
 
 /// What a client has to know about before it relies on it: see `GET /v1/status`.
-const FEATURES: &[&str] = &["playlist_folders", "playlist_folder_paths", "playlist_move", "hotcues_add"];
+const FEATURES: &[&str] = &["playlist_folders", "playlist_folder_paths", "playlist_move", "hotcues_add", "analyze"];
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
@@ -259,6 +264,7 @@ fn route(request: &Request, app: &AppHandle, allow_write: bool) -> Reply {
         ("POST", ["v1", "playlists", id, "move"]) => move_playlist(app, &state, id, &request.body, allow_write),
         ("DELETE", ["v1", "playlists", id]) => delete_playlist(app, &state, id, allow_write),
         ("POST", ["v1", "tracks", "import"]) => import_track(app, &request.body, allow_write),
+        ("POST", ["v1", "tracks", "analyze"]) => analyze_tracks(app, &state, &request.body, allow_write),
         ("GET", ["v1", "tracks", id, "cues"]) => track_cues(&state, id),
         ("POST", ["v1", "tracks", id, "grid"]) => edit_grid(app, &state, id, &request.body, allow_write),
         ("POST", ["v1", "tracks", id, "hotcues"]) => add_hot_cues(app, &state, id, &request.body, allow_write),
@@ -605,6 +611,113 @@ fn edit_grid(app: &AppHandle, state: &AppState, id: &str, body: &[u8], allow_wri
     let done = last.expect("at least one edit");
     tracing::info!(track = id, bpm_x100 = done.bpm_x100, beats = done.beats, "local API edited a grid");
     (200, json!({ "ok": true, "bpm_x100": done.bpm_x100, "beats": done.beats }))
+}
+
+/// Most tracks one `analyze` request may name: each is seconds of decoding and analysis, and the reply waits for all of them.
+const MAX_ANALYZE: usize = 8;
+
+/// What `POST /v1/tracks/analyze` asks for: the tracks, the analysis mode and the Analysis Setting dialog's own choices.
+struct AnalyzeRequest {
+    tracks: Vec<String>,
+    mode: &'static str,
+    settings: crate::analysis::AnalysisSettings,
+}
+
+/// `{"tracks": ["123", ...], "mode": "rbxport", "bpm_grid": true, "key": false, "high_precision": true, "min_bpm": 128, "max_bpm": 255}`:
+/// 1 to 8 tracks; everything but `tracks` is optional and defaults to the dialog as the searcher's "analyse again" button fills it (RBXport mode,
+/// a high precision BPM / Grid pass over 128 to 255 BPM, no key). A field of the wrong type is refused, not ignored.
+fn parse_analyze(body: &[u8]) -> Result<AnalyzeRequest, String> {
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| "the body is not JSON".to_owned())?;
+    let list = parsed.get("tracks").and_then(Value::as_array).ok_or_else(|| "\"tracks\" must be a list".to_owned())?;
+    if list.is_empty() || list.len() > MAX_ANALYZE {
+        return Err(format!("1 to {MAX_ANALYZE} tracks per request"));
+    }
+    let tracks: Vec<String> = list.iter().map(|v| content_id(v).ok_or_else(|| "each track is a content id".to_owned())).collect::<Result<_, _>>()?;
+    let mode = match parsed.get("mode") {
+        None | Some(Value::Null) => "rbxport",
+        Some(Value::String(m)) if m == "rbxport" => "rbxport",
+        Some(Value::String(m)) if m == "rekordbox" => "rekordbox",
+        Some(_) => return Err("\"mode\" is \"rbxport\" or \"rekordbox\"".to_owned()),
+    };
+    let flag = |name: &str, default: bool| -> Result<bool, String> {
+        match parsed.get(name) {
+            None | Some(Value::Null) => Ok(default),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("\"{name}\" is true or false")),
+        }
+    };
+    let number = |name: &str, default: f64| -> Result<f64, String> {
+        match parsed.get(name) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => v.as_f64().filter(|n| n.is_finite()).ok_or_else(|| format!("\"{name}\" is a number")),
+        }
+    };
+    let settings = crate::analysis::AnalysisSettings {
+        bpm_grid: flag("bpm_grid", true)?,
+        key: flag("key", false)?,
+        high_precision: flag("high_precision", true)?,
+        min_bpm: number("min_bpm", 128.0)?,
+        max_bpm: number("max_bpm", 255.0)?,
+        ..Default::default()
+    };
+    if !settings.bpm_grid && !settings.key {
+        return Err("choose \"bpm_grid\" or \"key\" to analyse".to_owned());
+    }
+    Ok(AnalyzeRequest { tracks, mode, settings })
+}
+
+/// The analysis command's own error, as an HTTP status: a bad choice is 400, a track that is gone 404, the rest (rekordbox running, a locked track) 409.
+fn analyze_status(kind: crate::error::ErrorKind) -> u16 {
+    match kind {
+        crate::error::ErrorKind::Malformed => 400,
+        crate::error::ErrorKind::NotFound => 404,
+        _ => 409,
+    }
+}
+
+/// The Analysis Setting dialog's job for 1 to 8 tracks, one after the other, as the interface's own command does it (the files go into the share tree,
+/// the BPM onto the row, `analysis:changed` tells a deck showing the track to redraw its waveform and grid). Once they are done the index is reloaded
+/// once, as the interface does when its analysis queue drains, so the table shows the new BPM (`library:changed`).
+pub(crate) fn analyze_tracks<R: tauri::Runtime>(app: &tauri::AppHandle<R>, state: &AppState, body: &[u8], allow_write: bool) -> Reply {
+    if !allow_write {
+        return fail(403, format!("writes are off; start rbxport with {WRITE_ENV}=1"));
+    }
+    let request = match parse_analyze(body) {
+        Ok(request) => request,
+        Err(message) => return fail(400, message),
+    };
+    let Ok(library) = state.library() else { return fail(503, "the library has not finished loading yet") };
+    if let Some(missing) = request.tracks.iter().find(|id| id.parse::<u64>().ok().and_then(|n| library.row_of_id(n)).is_none()) {
+        return fail(404, format!("no such track: {missing}"));
+    }
+    let mut done = Vec::new();
+    let mut refused: Option<(u16, String, String)> = None;
+    for id in &request.tracks {
+        match tauri::async_runtime::block_on(crate::analysis::analyse_track(
+            app.clone(), app.state(), app.state(), id.clone(), Some(request.mode.to_owned()), Some(request.settings.clone()), None, None,
+        )) {
+            Ok(r) => done.push(json!({
+                "id": r.track_id, "bpm_x100": r.bpm_x100, "beats": r.beats, "key": r.key, "duration_sec": r.duration_sec,
+                "elapsed_ms": r.elapsed_ms, "analysis_path": r.analysis_path,
+            })),
+            Err(e) => {
+                tracing::warn!(track = %id, error = %e.message, "local API analysis refused");
+                refused = Some((analyze_status(e.kind), e.full_message(), id.clone()));
+                break;
+            }
+        }
+    }
+    if !done.is_empty() {
+        let everyone = Arc::clone(&app.state::<Arc<AppState>>());
+        if let Err(e) = tauri::async_runtime::block_on(crate::commands::reload(app.clone(), everyone)) {
+            tracing::warn!(error = %e.message, "the index did not reload after a local API analysis");
+        }
+    }
+    if let Some((status, error, track)) = refused {
+        return (status, json!({ "error": error, "track": track, "analysed": done }));
+    }
+    tracing::info!(tracks = done.len(), mode = request.mode, high_precision = request.settings.high_precision, "local API analysed tracks");
+    (200, json!({ "ok": true, "analysed": done }))
 }
 
 /// `{"cues": [{"slot": "B", "ms": 88275}, ...]}`: hot cue letters A to H with positions in ms (up to 24 h), 1 to 16 of them.
@@ -1044,7 +1157,7 @@ mod tests {
         assert_eq!(status, 403);
         let (status, reply) = super::status(&state, true);
         assert_eq!(status, 200);
-        assert_eq!(reply["features"], json!(["playlist_folders", "playlist_folder_paths", "playlist_move", "hotcues_add"]));
+        assert_eq!(reply["features"], json!(["playlist_folders", "playlist_folder_paths", "playlist_move", "hotcues_add", "analyze"]));
     }
 
     /// The names of the top level in the order the tree shows them.
@@ -1358,6 +1471,53 @@ mod tests {
         assert_eq!(parse("GET /").map(|_| ()).unwrap_err().0, 400);
         let big = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD + 10));
         assert_eq!(parse(&big).map(|_| ()).unwrap_err().0, 431);
+    }
+
+    #[test]
+    fn an_analysis_request_names_one_to_eight_tracks_and_defaults_to_the_searchers_choices() {
+        let ok = parse_analyze(br#"{"tracks": ["12", 7]}"#).unwrap();
+        assert_eq!(ok.tracks, vec!["12".to_owned(), "7".to_owned()]);
+        assert_eq!(ok.mode, "rbxport");
+        let s = &ok.settings;
+        assert_eq!((s.bpm_grid, s.key, s.high_precision, s.min_bpm, s.max_bpm), (true, false, true, 128.0, 255.0));
+        let own = parse_analyze(br#"{"tracks": ["1"], "mode": "rekordbox", "bpm_grid": false, "key": true, "high_precision": false, "min_bpm": 70, "max_bpm": 180}"#).unwrap();
+        assert_eq!(own.mode, "rekordbox");
+        let s = &own.settings;
+        assert_eq!((s.bpm_grid, s.key, s.high_precision, s.min_bpm, s.max_bpm), (false, true, false, 70.0, 180.0));
+        for bad in [
+            &br#"{"tracks": []}"#[..],
+            br#"{"tracks": ["x1"]}"#,
+            br#"{"tracks": [""]}"#,
+            br#"{"tracks": [1.5]}"#,
+            br#"{"track": "1"}"#,
+            br#"{"tracks": ["1"], "mode": "fast"}"#,
+            br#"{"tracks": ["1"], "mode": 3}"#,
+            br#"{"tracks": ["1"], "key": "yes"}"#,
+            br#"{"tracks": ["1"], "min_bpm": "128"}"#,
+            br#"{"tracks": ["1"], "bpm_grid": false, "key": false}"#,
+            b"[]",
+            b"nope",
+        ] {
+            assert!(parse_analyze(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+        let many = format!(r#"{{"tracks": [{}]}}"#, (1..=9).map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(","));
+        assert!(parse_analyze(many.as_bytes()).is_err(), "over 8 tracks");
+        assert!(parse_analyze(many.replace(",\"9\"", "").as_bytes()).is_ok(), "8 tracks");
+    }
+
+    #[test]
+    fn an_analysis_is_refused_before_anything_is_decoded_when_writes_are_off_the_body_is_bad_or_a_track_is_unknown() {
+        let (_dir, app) = app_over_fixture();
+        let state = app.state::<Arc<AppState>>();
+        let known = state.library().unwrap().ids.first().unwrap().to_string();
+        let off = analyze_tracks(app.handle(), &state, format!(r#"{{"tracks": ["{known}"]}}"#).as_bytes(), false);
+        assert_eq!(off.0, 403);
+        let bad = analyze_tracks(app.handle(), &state, br#"{"tracks": []}"#, true);
+        assert_eq!(bad.0, 400);
+        let unknown = analyze_tracks(app.handle(), &state, format!(r#"{{"tracks": ["{known}", "999999999"]}}"#).as_bytes(), true);
+        assert_eq!(unknown.0, 404);
+        assert!(unknown.1["error"].as_str().unwrap().contains("999999999"));
+        assert!(FEATURES.contains(&"analyze"), "a client asks the status before it relies on the route");
     }
 
     #[test]
