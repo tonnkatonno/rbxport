@@ -97,6 +97,18 @@ for two seconds is sent again, and a load from `rekordbox` that begins two
 seconds or more after the command is the deck's own and starts the offer over
 (`Offer` in `crates/rbl-link/src/lib.rs`, `beacon::Held::first_seen`).
 
+The same happens to a load someone asks for by hand, a drop or a Load to
+player: on 2026-12-19 the first two loads asked after LINK was started, half a
+minute before, were answered `[n, 0, 0, 0]` and did nothing, and the person
+asked again; 6 of 36 commands in all were answered so. The deck's answer is
+kept (`beacon::LoadReply`), and a load that was declined is sent again, the
+same command, 1.5 seconds after the answer, four times at most
+(`LinkExport::retry_declined_loads`, called with the hand-over twice a
+second). It is not sent again when the deck has shown a load since the
+command, ours taken or one of its own at the deck, nor when it does not answer
+at all; and while a deck is to be asked again, what it holds is not sent over
+the load (`hand_over_stems` leaves it be).
+
 LINK has no command that moves a player's playhead: the load command names a
 track and nothing else. What does move it is the player's own `AUTO CUE` on
 `MEMORY`, which cues a track it loads at its first memory cue. So a track at

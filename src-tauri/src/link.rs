@@ -604,6 +604,11 @@ impl Session {
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(REPORT_EVERY);
                     let Some(state) = weak.upgrade() else { return };
+                    // A deck that said it did not take a load it was asked is
+                    // asked again, before anything else is sent it.
+                    for (player, track) in state.with_link(Session::retry_declined_loads).unwrap_or_default() {
+                        tracing::info!(player, track, "the player did not take a load: asking again");
+                    }
                     // A deck that took a track without its stems, and has
                     // not played it, is sent it again with them.
                     for (player, track) in state.with_link(Session::hand_over_stems).unwrap_or_default() {
@@ -696,6 +701,11 @@ impl Session {
     /// See [`LinkExport::hand_over_stems`].
     pub fn hand_over_stems(&self) -> Vec<(u8, u32)> {
         self.export.as_ref().map_or_else(Vec::new, LinkExport::hand_over_stems)
+    }
+
+    /// See [`LinkExport::retry_declined_loads`].
+    pub fn retry_declined_loads(&self) -> Vec<(u8, u32)> {
+        self.export.as_ref().map_or_else(Vec::new, LinkExport::retry_declined_loads)
     }
 
     /// The interface this session runs on, when the stem player is not

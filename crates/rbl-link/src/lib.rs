@@ -202,6 +202,21 @@ pub struct LinkExport {
     /// loaded again: their `AUTO CUE` level is not `MEMORY`. A track moved in
     /// is left alone on them for as long as they stay on the link.
     loses_place: parking_lot::Mutex<HashSet<u8>>,
+    /// Per player number, the load someone last asked of it, until the player
+    /// has taken it ([`LinkExport::retry_declined_loads`]).
+    asked: parking_lot::Mutex<HashMap<u8, Asked>>,
+}
+
+/// A load someone asked of a player, kept for as long as the player may have
+/// to be asked again.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    track: u32,
+    /// It went off the stem player's USB, not from `rekordbox`.
+    stem: bool,
+    /// When the last command went out, and how many have.
+    sent_at: std::time::Instant,
+    sends: u8,
 }
 
 /// What [`LinkExport::hand_over_stems`] keeps of one player, for the track it
@@ -252,6 +267,57 @@ const TAKES_BY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How many times a load is sent for one load a player holds, before it is
 /// left as it is.
 const SENDS: u8 = 4;
+
+/// How long a player has to answer a load command: one answers within a few
+/// milliseconds ([`rbl_prolink::load_track_command_from`]).
+const ANSWERS_BY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long after a player said it did not take a load it is asked again.
+/// [OBS, 2026-12-18 and 19, CDJ-2000NXS2 1.87] One that does not is busy: the
+/// two of the first loads asked after LINK was started were each taken by the
+/// next, five to nine seconds later. How long a busy spell lasts is not known.
+const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// How many times a load someone asks for is sent to a player that does not
+/// take it, the first included.
+const ASKS: u8 = 4;
+
+/// What is to be done about a load someone asked of a player.
+#[derive(Debug, PartialEq, Eq)]
+enum Ask {
+    /// Nothing yet.
+    Wait,
+    /// It was taken, or it is not to be asked again.
+    Done,
+    /// Send it once more.
+    Again,
+    /// It has been sent as often as it is to be.
+    GiveUp,
+}
+
+/// What to do about `asked`, given what the player last `reply`ed and whether
+/// it has `shown` a load since the command went out. A load shown since is
+/// the command taken, whatever the player said of it, or one of its own: in
+/// either case it is not to be taken over.
+fn next_ask(asked: &Asked, reply: Option<beacon::LoadReply>, shown: bool, now: std::time::Instant) -> Ask {
+    if shown {
+        return Ask::Done;
+    }
+    // An answer from before the last command is not an answer to it.
+    let Some(reply) = reply.filter(|reply| reply.at >= asked.sent_at) else {
+        // A player that does not answer is not asked again: what it did not hear is not known.
+        return if now.saturating_duration_since(asked.sent_at) < ANSWERS_BY { Ask::Wait } else { Ask::Done };
+    };
+    if !reply.declined {
+        Ask::Done
+    } else if asked.sends >= ASKS {
+        Ask::GiveUp
+    } else if now.saturating_duration_since(reply.at) < ASK_AGAIN_AFTER {
+        Ask::Wait
+    } else {
+        Ask::Again
+    }
+}
 
 /// The port a deck asks a player's portmap on: the privileged one, where
 /// rekordbox's is 50111. [OBS static, CDJ-2000NXS2 1.87] A deck picks by the
@@ -464,6 +530,7 @@ impl LinkExport {
             stem: parking_lot::Mutex::new(None),
             offers: parking_lot::Mutex::default(),
             loses_place: parking_lot::Mutex::default(),
+            asked: parking_lot::Mutex::default(),
         })
     }
 
@@ -692,6 +759,9 @@ impl LinkExport {
     /// A track with stems in the stem bank goes to a player that takes them
     /// as a track off the stem player's USB, which is the only source that
     /// player's stems work from ([`StemPlayer`]).
+    ///
+    /// A player that is busy answers that it did not take the command and does
+    /// nothing; it is asked again ([`LinkExport::retry_declined_loads`]).
     pub fn load_track(&self, player_number: u8, track_id: u32) -> std::io::Result<()> {
         let player = self
             .beacon
@@ -699,9 +769,12 @@ impl LinkExport {
             .into_iter()
             .find(|p| p.number == player_number);
         // This is a load someone asks for: what was tried with the player
-        // before does not count, and it starts where a load starts.
+        // before does not count, and it starts where a load starts. What was
+        // asked of it before is not asked again.
         let tried = self.offers.lock().remove(&player_number);
+        self.asked.lock().remove(&player_number);
         self.catalog.stand_anywhere(player_number);
+        let mut stem = false;
         if let Some(player) = &player {
             if !self.files.is_mounted(player.address) {
                 return Err(std::io::Error::new(
@@ -721,12 +794,90 @@ impl LinkExport {
                             && held.off_stem_player
                             && tried.is_some_and(|offer| offer.load == held.load && !offer.has_them)
                     });
-                if !bare {
-                    return self.beacon.load_stem_track(player_number, track_id);
-                }
+                stem = !bare;
             }
         }
-        self.beacon.load_track(player_number, track_id)
+        // Taken before the command goes out, so that the answer, which comes
+        // within milliseconds, is never taken for one to an earlier command.
+        let sent_at = std::time::Instant::now();
+        self.send_load(player_number, track_id, stem)?;
+        self.asked.lock().insert(player_number, Asked { track: track_id, stem, sent_at, sends: 1 });
+        Ok(())
+    }
+
+    fn send_load(&self, player_number: u8, track_id: u32, stem: bool) -> std::io::Result<()> {
+        if stem {
+            self.beacon.load_stem_track(player_number, track_id)
+        } else {
+            self.beacon.load_track(player_number, track_id)
+        }
+    }
+
+    /// Sends a player a load someone asked of it once more, when it answered
+    /// that it did not take it: a deck that is busy says so and does nothing
+    /// ([`beacon::LoadReply`]), where a person at the deck would have to ask
+    /// again. The same command goes out [`ASK_AGAIN_AFTER`] after the answer,
+    /// up to [`ASKS`] times in all. Not when the player has shown a load
+    /// since, whether ours taken or one of its own: that is not to be taken
+    /// over. A player that does not answer at all is not asked again. To be
+    /// called every so often while the link is up; answers with the players
+    /// and tracks sent again.
+    pub fn retry_declined_loads(&self) -> Vec<(u8, u32)> {
+        self.retry_declined_loads_at(std::time::Instant::now())
+    }
+
+    fn retry_declined_loads_at(&self, now: std::time::Instant) -> Vec<(u8, u32)> {
+        let mut asked = self.asked.lock();
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let held = self.beacon.held();
+        let mut again = Vec::new();
+        asked.retain(|&number, ask| {
+            let shown = held.iter().any(|(player, held)| *player == number && held.first_seen() >= ask.sent_at);
+            match next_ask(ask, self.beacon.load_reply(number), shown, now) {
+                Ask::Wait => true,
+                Ask::Done => false,
+                Ask::GiveUp => {
+                    tracing::warn!(
+                        player = number,
+                        track = ask.track,
+                        sends = ask.sends,
+                        "the player took none of the loads it was asked: left as it is",
+                    );
+                    false
+                }
+                Ask::Again => {
+                    let sent_at = std::time::Instant::now();
+                    match self.send_load(number, ask.track, ask.stem) {
+                        Ok(()) => {
+                            (ask.sent_at, ask.sends) = (sent_at, ask.sends.saturating_add(1));
+                            again.push((number, ask.track));
+                            true
+                        }
+                        Err(error) => {
+                            tracing::warn!(player = number, track = ask.track, %error, "a load could not be asked of the player again");
+                            false
+                        }
+                    }
+                }
+            }
+        });
+        again
+    }
+
+    /// The players that said they did not take a load someone asked of them,
+    /// and are yet to be asked again: what they hold is not to be sent over
+    /// the load.
+    fn waiting_to_be_asked_again(&self) -> HashSet<u8> {
+        self.asked
+            .lock()
+            .iter()
+            .filter(|(number, ask)| {
+                self.beacon.load_reply(**number).is_some_and(|reply| reply.declined && reply.at >= ask.sent_at)
+            })
+            .map(|(number, _)| *number)
+            .collect()
     }
 
     /// Sends a player the track it holds once more, off the stem player's
@@ -755,6 +906,7 @@ impl LinkExport {
             return Vec::new();
         }
         let players = self.beacon.players();
+        let waiting = self.waiting_to_be_asked_again();
         let mut offers = self.offers.lock();
         let mut loses_place = self.loses_place.lock();
         loses_place.retain(|number| players.iter().any(|player| player.number == *number));
@@ -762,6 +914,11 @@ impl LinkExport {
         let mut sent = Vec::new();
         for (number, held) in self.beacon.held() {
             let Some(player) = players.iter().find(|player| player.number == number) else { continue };
+            // A player that did not take a load someone asked of it is asked
+            // again: what it holds is not to be sent over that.
+            if waiting.contains(&number) {
+                continue;
+            }
             let offer = offers.entry(number).or_default();
             if offer.track != held.track {
                 *offer = Offer { track: held.track, ..Offer::default() };
@@ -1045,6 +1202,34 @@ mod tests {
             mac: [0, 1, 2, 3, 4, 5],
             internal,
         }
+    }
+
+    #[test]
+    fn a_load_a_player_declines_is_asked_again_a_few_times() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let reply = |ms: u64, declined| Some(beacon::LoadReply { at: at(ms), declined });
+        let mut asked = Asked { track: 7, stem: true, sent_at: start, sends: 1 };
+        // No answer yet: waited for, and then let go, as a player that does not
+        // answer is not asked again.
+        assert_eq!(next_ask(&asked, None, false, at(500)), Ask::Wait);
+        assert_eq!(next_ask(&asked, None, false, at(2000)), Ask::Done);
+        // Taken.
+        assert_eq!(next_ask(&asked, reply(5, false), false, at(2000)), Ask::Done);
+        // Declined: given a moment, and then asked again.
+        assert_eq!(next_ask(&asked, reply(5, true), false, at(1000)), Ask::Wait);
+        assert_eq!(next_ask(&asked, reply(5, true), false, at(1505)), Ask::Again);
+        // Not when it has shown a load since, ours or one of its own.
+        assert_eq!(next_ask(&asked, reply(5, true), true, at(1600)), Ask::Done);
+        // An answer from before the last command is not an answer to it.
+        asked = Asked { sent_at: at(1600), sends: 2, ..asked };
+        assert_eq!(next_ask(&asked, reply(5, true), false, at(1700)), Ask::Wait);
+        assert_eq!(next_ask(&asked, reply(5, true), false, at(3700)), Ask::Done);
+        // The last of the asks, declined, is not followed by another.
+        asked.sends = ASKS;
+        assert_eq!(next_ask(&asked, reply(1650, true), false, at(1700)), Ask::GiveUp);
+        assert_eq!(next_ask(&asked, reply(1650, false), false, at(1700)), Ask::Done);
     }
 
     #[test]

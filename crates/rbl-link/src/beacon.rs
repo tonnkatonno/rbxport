@@ -319,6 +319,19 @@ pub struct Player {
     pub last_seen: Instant,
 }
 
+/// What a player last answered to a load command, and when it did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadReply {
+    pub at: Instant,
+    /// The answer says the player did not take the command. [OBS, 2026-12-18
+    /// and 19, CDJ-2000NXS2 1.87] Of 36 commands, the 30 answered
+    /// `[n, 1, 0, 0]` were each followed by a new load within a fraction of a
+    /// second, and the 6 answered `[n, 0, 0, 0]` by none: the deck kept what
+    /// it had. That the second byte tells the two apart is not proved, but it
+    /// is where the two sorts of answer differ.
+    pub declined: bool,
+}
+
 /// Everything the threads learn, for the app to read.
 #[derive(Default)]
 struct Shared {
@@ -349,10 +362,22 @@ struct Shared {
     held: HashMap<u8, Option<Held>>,
     /// The loads seen so far, on all players.
     loads: u64,
+    /// What each player last answered to a load command.
+    replies: HashMap<u8, LoadReply>,
 }
 
 impl Shared {
     fn rejected(&self) -> bool { self.join.as_ref().is_some_and(Join::rejected) }
+
+    /// Takes in a player's answer to a load command: `address` is where it
+    /// came from, `fields` what it says. An all-in-one answers for the player
+    /// the command named, which is the first of its fields; one that names
+    /// none at that address is taken for the lowest there.
+    fn hear_load_reply(&mut self, address: Ipv4Addr, fields: [u8; 4], at: Instant) {
+        let numbers = || self.players.values().filter(|player| player.address == address).map(|player| player.number);
+        let Some(number) = numbers().find(|number| *number == fields[0]).or_else(|| numbers().min()) else { return };
+        self.replies.insert(number, LoadReply { at, declined: fields[1] == 0 });
+    }
 
     /// The stem player's number, `0` while it is off the link.
     fn stem_number(&self) -> u8 {
@@ -837,6 +862,11 @@ impl Beacon {
             self.shared.lock().held.iter().filter_map(|(number, held)| held.map(|held| (*number, held))).collect();
         held.sort_by_key(|(number, _)| *number);
         held
+    }
+
+    /// What player `player_number` last answered to a load command.
+    pub fn load_reply(&self, player_number: u8) -> Option<LoadReply> {
+        self.shared.lock().replies.get(&player_number).copied()
     }
 
     /// Tells player `player_number` to load `track_id` from our library.
@@ -1670,6 +1700,7 @@ fn status_loop(
                 if let Ok(response) = rbl_prolink::LoadTrackResponse::decode(packet) {
                     tracing::info!(from = %from.ip(), name = %response.name, fields = ?response.fields,
                         "player replied to a load track command");
+                    shared.lock().hear_load_reply(*from.ip(), response.fields, Instant::now());
                 } else {
                     tracing::debug!(%from, len = packet.len(), "malformed load track response ignored");
                 }
@@ -3395,6 +3426,36 @@ mod all_in_one_tests {
         follow(&mut shared, PlayState::Loading, 1, start, 3000);
         assert_ne!(held(&shared).load, first.load);
         assert_eq!(held(&shared).first_seen(), at(3000));
+    }
+
+    #[test]
+    fn what_a_player_answers_to_a_load_command_is_kept_for_the_player_that_said_it() {
+        let (now, here, there) = (Instant::now(), Ipv4Addr::new(169, 254, 20, 2), Ipv4Addr::new(169, 254, 20, 3));
+        let mut shared = Shared {
+            players: HashMap::from([
+                (1, player(1, here, DeviceType::Cdj)),
+                (2, player(2, here, DeviceType::Cdj)),
+                (3, player(3, there, DeviceType::Cdj)),
+            ]),
+            ..Shared::default()
+        };
+        assert_eq!(shared.replies.get(&3), None, "nothing said yet");
+        shared.hear_load_reply(there, [3, 0, 0, 0], now);
+        assert_eq!(shared.replies.get(&3), Some(&LoadReply { at: now, declined: true }), "[n, 0, 0, 0] is a no");
+        let later = now + Duration::from_secs(2);
+        shared.hear_load_reply(there, [3, 1, 0, 0], later);
+        assert_eq!(shared.replies.get(&3), Some(&LoadReply { at: later, declined: false }), "the last answer stands");
+        // An all-in-one's answer is for the player it names.
+        shared.hear_load_reply(here, [2, 0, 0, 0], now);
+        assert_eq!(shared.replies.get(&2), Some(&LoadReply { at: now, declined: true }));
+        assert_eq!(shared.replies.get(&1), None);
+        // One that names none there is taken for the lowest at that address.
+        shared.hear_load_reply(here, [9, 1, 0, 0], later);
+        assert_eq!(shared.replies.get(&1), Some(&LoadReply { at: later, declined: false }));
+        // From an address that holds no player, there is nobody it is for.
+        let before = shared.replies.len();
+        shared.hear_load_reply(Ipv4Addr::new(169, 254, 20, 9), [3, 0, 0, 0], later);
+        assert_eq!(shared.replies.len(), before);
     }
 
     #[test]

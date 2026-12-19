@@ -723,3 +723,100 @@ fn a_track_with_stems_is_loaded_off_the_stem_player_and_the_rest_from_rekordbox(
     link.stop();
     assert!(database_port(stem.query).is_err(), "the stem player went with the link");
 }
+
+/// A deck that is busy answers a load command that it did not take (`1a` with
+/// `[n, 0, 0, 0]`) and does nothing [OBS, 2026-12-19, CDJ-2000NXS2 1.87]: two
+/// of the first loads asked by hand after LINK was started went so. It is
+/// asked again a moment later, until it takes it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_load_a_deck_does_not_take_is_asked_again() {
+    use rbl_link::LinkState;
+    use rbl_prolink::{load_track_command_from, load_track_response, REKORDBOX_NAME, SLOT_REKORDBOX};
+
+    const LOAD_TRACK: u8 = 0x19;
+
+    let mut deck = Deck::new();
+    let served = serve_on(Ports { player: deck.port(), ..Ports::EPHEMERAL });
+    let (link, track) = (&served.link, served.track);
+    deck.join(link.beacon_ports().0);
+    until("the link did not come up", || link.link_state() == LinkState::Up { number: LINK_DEVICE_NUMBER });
+    let (export, _) = rbl_link::files::split(&served.path).unwrap();
+    let _main = mount(link.portmap_address(), &export).unwrap();
+    let from_rekordbox = |track| {
+        load_track_command_from(REKORDBOX_NAME, LINK_DEVICE_NUMBER, Deck::NUMBER, LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track)
+    };
+    let to = (std::net::Ipv4Addr::LOCALHOST, link.beacon_ports().1);
+    let (declines, takes) = ([Deck::NUMBER, 0, 0, 0], [Deck::NUMBER, 1, 0, 0]);
+    let answers = |fields: [u8; 4]| {
+        deck.socket.send_to(&load_track_response("CDJ-2000NXS2", Deck::NUMBER, fields), to).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    // What the deck shows of what it holds, as the status packets say it.
+    let (loading, cued) = (0x02, 0x06);
+    let shows = |device: u8, slot: u8, id: u32, play: u8| {
+        for _ in 0..3 {
+            deck.socket.send_to(&deck_status(device, slot, id, play), to).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    // Nothing more is sent to the deck for a while.
+    let nothing_more_for = |ms: u64| {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let mut buffer = [0_u8; 2048];
+        while std::time::Instant::now() < end {
+            assert!(link.retry_declined_loads().is_empty(), "asked again");
+            if let Ok((length, _)) = deck.socket.recv_from(&mut buffer) {
+                assert_ne!(rbl_prolink::packet_kind(&buffer[..length]), Ok(LOAD_TRACK), "asked again");
+            }
+        }
+    };
+    let asked_again = || {
+        let again = std::cell::RefCell::new(Vec::new());
+        until("the deck was not asked again", || {
+            *again.borrow_mut() = link.retry_declined_loads();
+            !again.borrow().is_empty()
+        });
+        again.into_inner()
+    };
+
+    // The deck says it did not take it: it is given a moment, and then sent
+    // the same command again.
+    link.load_track(Deck::NUMBER, track).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track));
+    answers(declines);
+    let declined = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(link.retry_declined_loads().is_empty(), "the deck is given a moment");
+    assert_eq!(asked_again(), [(Deck::NUMBER, track)]);
+    assert!(declined.elapsed() >= std::time::Duration::from_millis(1400), "{:?}", declined.elapsed());
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track));
+    // It takes that one: nothing more goes out.
+    answers(takes);
+    nothing_more_for(2300);
+
+    // What is asked next is what is asked again, not what was asked before.
+    link.load_track(Deck::NUMBER, track + 1).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 1));
+    answers(declines);
+    link.load_track(Deck::NUMBER, track + 2).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 2));
+    answers(declines);
+    assert_eq!(asked_again(), [(Deck::NUMBER, track + 2)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 2));
+    answers(takes);
+    nothing_more_for(500);
+
+    // A deck that shows a load meanwhile is not asked again: it took the
+    // command after all, or it was given a load at the deck.
+    shows(0, 0, 0, 0);
+    link.load_track(Deck::NUMBER, track).unwrap();
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track));
+    answers(declines);
+    shows(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 1, loading);
+    shows(LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track + 1, cued);
+    nothing_more_for(2300);
+
+    let Served { link, _dir, .. } = served;
+    link.stop();
+}

@@ -1115,6 +1115,19 @@ impl LoadTrackResponse {
     }
 }
 
+/// A player's answer to a Load Track command, as a player says it: `kind 1a`,
+/// 40 bytes, byte for byte what a CDJ-3000 sent (captured 2026-09-13, pinned
+/// in the tests). `device_number` is the player's own number. For a test deck
+/// to answer with; nothing in the app says it.
+pub fn load_track_response(name: &str, device_number: u8, fields: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    write_status_header(&mut out, LOAD_TRACK_ACK_KIND, name);
+    // 0x1f..0x24: 01, 00, the player's number, then the length of what follows.
+    out.extend_from_slice(&[0x01, 0x00, device_number, 0x00, 0x04]);
+    out.extend_from_slice(&fields);
+    out
+}
+
 /// Byte length of a Load Track command.
 pub const LOAD_TRACK_LEN: usize = 0x58;
 
@@ -1162,6 +1175,12 @@ pub fn load_track_command(name: &str, from_device: u8, to_device: u8, track_id: 
 /// (bar one deck's own browse of the stem player's root menu), and the deck
 /// kept the track it had. That the second byte says "taken" is not proved,
 /// but it is where the two sorts of answer differ.
+///
+/// [OBS, 2026-12-19, CDJ-2000NXS2 1.87] The same of 8 more, one of them a
+/// plain load from `rekordbox`: 6 answered `[n, 1, 0, 0]`, each followed by a
+/// new load, and 2 answered `[n, 0, 0, 0]`, followed by none. Those two were
+/// the first loads asked by hand, half a minute after LINK was started; asked
+/// again by hand five and nine seconds later, they were taken.
 pub fn load_track_command_from(
     name: &str,
     from_device: u8,

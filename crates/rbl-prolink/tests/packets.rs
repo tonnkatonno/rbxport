@@ -686,6 +686,17 @@ fn load_track_response_preserves_raw_fields_and_rejects_malformed_frames() {
     assert_eq!(LoadTrackResponse::decode(&wire), Err(PacketError::BadMagic));
 }
 
+#[test]
+fn a_load_track_response_is_built_as_a_player_says_it() {
+    use rbl_prolink::{load_track_response, LoadTrackResponse};
+    assert_eq!(load_track_response("CDJ-3000", 3, [3, 1, 0, 0]), hex(CAPTURED_LOAD_TRACK_ACK));
+    assert_eq!(load_track_response("CDJ-3000", 1, [1, 1, 0, 0]), hex(CAPTURED_LOAD_TRACK_ACK_PLAYER_1));
+    let declined = load_track_response("CDJ-2000NXS2", 2, [2, 0, 0, 0]);
+    let response = LoadTrackResponse::decode(&declined).unwrap();
+    assert_eq!((response.name.as_str(), response.fields), ("CDJ-2000NXS2", [2, 0, 0, 0]));
+    assert_eq!(declined[0x21], 2, "the player that says it");
+}
+
 /// A DJM-V5's keep-alive, verbatim from the wire (2026-09-13, device 33 at
 /// 192.168.1.66): it announces device type `03`, not the community-documented
 /// `02`, and must still be read as a mixer or it shows up as a nameless
