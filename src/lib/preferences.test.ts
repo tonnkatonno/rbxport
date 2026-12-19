@@ -69,6 +69,31 @@ describe("sanitisePreferences", () => {
     expect(sanitisePreferences({ djSystem: { newestFirstPlaylists: ["900000", "", 12, "900001", "900000"] } }).djSystem.newestFirstPlaylists)
       .toEqual(["900000", "900001"]);
   });
+  it("asks for ten partners, from the searcher's narrowing, and takes only a whole number of one to fifty", () => {
+    expect(DEFAULT_PREFERENCES.djSystem.partnerListLength).toBe(10);
+    expect(DEFAULT_PREFERENCES.djSystem.partnersNarrowed).toBe(true);
+    expect(sanitisePreferences({ djSystem: {} }).djSystem.partnerListLength).toBe(10);
+    for (const kept of [1, 7, 25, 50]) {
+      expect(sanitisePreferences({ djSystem: { partnerListLength: kept } }).djSystem.partnerListLength).toBe(kept);
+    }
+    for (const dropped of [0, -3, 51, 200, 7.5, "20", null, Number.NaN]) {
+      expect(sanitisePreferences({ djSystem: { partnerListLength: dropped } }).djSystem.partnerListLength).toBe(10);
+    }
+    expect(sanitisePreferences({ djSystem: { partnersNarrowed: false } }).djSystem.partnersNarrowed).toBe(false);
+    expect(sanitisePreferences({ djSystem: { partnersNarrowed: "no" } }).djSystem.partnersNarrowed).toBe(true);
+  });
+  it("keeps no folder in an order unless one was chosen, and keeps only a folder with one of the four orders", () => {
+    expect(DEFAULT_PREFERENCES.djSystem.folderOrders).toEqual({});
+    expect(sanitisePreferences({ djSystem: {} }).djSystem.folderOrders).toEqual({});
+    for (const bad of ["name", ["name"], 12, null]) {
+      expect(sanitisePreferences({ djSystem: { folderOrders: bad } }).djSystem.folderOrders).toEqual({});
+    }
+    expect(
+      sanitisePreferences({
+        djSystem: { folderOrders: { "900000": "-created", root: "name", "900001": "newest", "900002": 3, "": "name", "900003": "-name", "900004": "created" } },
+      }).djSystem.folderOrders,
+    ).toEqual({ "900000": "-created", root: "name", "900003": "-name", "900004": "created" });
+  });
   it("keeps the Newest list unless the switch is turned off", () => {
     expect(DEFAULT_PREFERENCES.djSystem.keepNewestList).toBe(true);
     expect(sanitisePreferences({ djSystem: {} }).djSystem.keepNewestList).toBe(true);

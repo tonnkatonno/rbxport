@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   deckMenu, deleteKeyAction, deviceTrackMenu, deviceTreeMenu, doubleRows, enabled, entriesOf, MISSING_TRACK_MENU, MISSING_TRACK_TITLE,
-  SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type DoubleMenuPartner, type MenuContext, type MenuRow,
+  ORDER_WORDS, partnerLabel, SEPARATOR, shortcutMenu, TRACK_MENU, trackMenuFor, treeMenu, type DoubleMenuPartner, type MenuContext, type MenuRow,
 } from "./contextMenus";
 
 const OPEN: MenuContext = { inPlaylist: true, hasFile: true, readOnly: false };
@@ -160,13 +160,31 @@ describe("Calculate 10 Best Double Possibilities", () => {
 
   it("says so when nothing fits, and what else the answer says under the list", () => {
     expect(doubleRows({ status: "list", partners: [] })).toEqual([{ label: "No partner found", action: null }]);
+    // Nothing found says so first, and the reason follows it.
     expect(labels(doubleRows({ status: "list", partners: [], note: "the seed has no key or BPM" }))).toEqual([
-      SEPARATOR, "the seed has no key or BPM",
+      "No partner found", SEPARATOR, "the seed has no key or BPM",
     ]);
     const rows = doubleRows({ status: "list", partners: [partner("7", 80)], note: "2 more not in this library" });
     expect(labels(rows)).toEqual(["Artist 7 \u2013 Title 7", SEPARATOR, "2 more not in this library"]);
     // A note can be longer than the row is wide: the hover text holds all of it.
     expect(entriesOf(rows).at(-1)?.tip).toBe("2 more not in this library");
+  });
+
+  it("says the list kept to the searcher's narrowing, above anything else the answer says", () => {
+    const rows = doubleRows({
+      status: "list",
+      partners: [partner("7", 80)],
+      narrowing: "Narrowed to 6 playlists / folders (3,455 tracks)",
+      note: "2 more not in this library",
+    });
+    expect(labels(rows)).toEqual([
+      "Artist 7 \u2013 Title 7", SEPARATOR, "Narrowed to 6 playlists / folders (3,455 tracks)", "2 more not in this library",
+    ]);
+    expect(entriesOf(rows).slice(1).every((e) => e.action === null && e.tip === e.label)).toBe(true);
+    // A narrowing that left nothing to offer: it still says it, after the plain "nothing found".
+    expect(labels(doubleRows({ status: "list", partners: [], narrowing: "Narrowed to 2 playlists / folders (40 tracks)" }, "transition"))).toEqual([
+      "No transition found", SEPARATOR, "Narrowed to 2 playlists / folders (40 tracks)",
+    ]);
   });
 
   it("asks which player once one is picked, and offers the way back", () => {
@@ -190,6 +208,22 @@ describe("Calculate 10 Best Double Possibilities", () => {
   it("says so when there is no player to load into", () => {
     const rows = doubleRows({ status: "where", partner: partner("7", 87), targets: [] });
     expect(entriesOf(rows).some((e) => e.label.startsWith("No player to load into") && e.action === null)).toBe(true);
+  });
+
+  it("names how many it asks for, ten unless Preferences say otherwise, in both entries", () => {
+    expect(partnerLabel("double")).toBe("Calculate 10 Best Double Possibilities");
+    expect(partnerLabel("transition")).toBe("Calculate 10 Best Transition Possibilities");
+    expect(partnerLabel("double", 25)).toBe("Calculate 25 Best Double Possibilities");
+    const rows = trackMenuFor(2, [], [], { partnerCount: 25 });
+    const bound = entriesOf(rows).filter((e) => e.action === "doublePartners" || e.action === "transitionPartners");
+    expect(bound.map((e) => [e.action, e.label])).toEqual([
+      ["doublePartners", "Calculate 25 Best Double Possibilities"],
+      ["transitionPartners", "Calculate 25 Best Transition Possibilities"],
+    ]);
+    // Everything else about the entries is as it was: the arrow, the rule, what is under it.
+    expect(bound.every((e) => e.submenu === true && e.needs === "track")).toBe(true);
+    expect(entry(trackMenuFor(2))?.label).toBe("Calculate 10 Best Double Possibilities");
+    expect(entriesOf(trackMenuFor(2, [], [], { partnerCount: 1 })).some((e) => e.label === "Calculate 1 Best Double Possibilities")).toBe(true);
   });
 
   it("is filled in by trackMenuFor for the state it is given, and by the hint before that", () => {
@@ -248,7 +282,7 @@ describe("Calculate 10 Best Transition Possibilities", () => {
   it("says so in its own words when nothing fits", () => {
     expect(doubleRows({ status: "list", partners: [] }, "transition")).toEqual([{ label: "No transition found", action: null }]);
     expect(labels(doubleRows({ status: "list", partners: [], note: "the seed has no key or BPM" }, "transition"))).toEqual([
-      SEPARATOR, "the seed has no key or BPM",
+      "No transition found", SEPARATOR, "the seed has no key or BPM",
     ]);
   });
 
@@ -288,6 +322,75 @@ describe("treeMenu", () => {
     const full = entriesOf(treeMenu("folder")).find((e) => e.label === "Sort Items");
     expect(full?.action).toBe("sortItems");
     expect(enabled(full ?? { label: "", action: null }, OPEN)).toBe(true);
+  });
+
+  it("has Order by on a folder and on the Playlists heading, under Sort Items, only when it is asked for", () => {
+    // Not asked for (the default): rekordbox's menu, as it was.
+    expect(entriesOf(treeMenu("folder")).map((e) => e.label)).not.toContain("Order by");
+    expect(entriesOf(treeMenu("collection")).map((e) => e.label)).not.toContain("Order by");
+
+    const folder = entriesOf(treeMenu("folder", [], true, undefined, false, null)).map((e) => e.label);
+    expect(folder.slice(folder.indexOf("Sort Items"), folder.indexOf("Sort Items") + 3)).toEqual(["Sort Items", "Order by", "Add To Shortcut"]);
+    const heading = entriesOf(treeMenu("collection", [], true, undefined, false, null)).map((e) => e.label);
+    expect(heading).toEqual(["Create New Playlist", "Create New Intelligent Playlist", "Create New Folder", "Sort Items", "Order by"]);
+    // A playlist has no children to order.
+    for (const kind of ["playlist", "smartPlaylist"] as const) {
+      expect(entriesOf(treeMenu(kind, [], true, undefined, false, null)).map((e) => e.label)).not.toContain("Order by");
+    }
+  });
+
+  it("offers Order by on an empty folder too, because it is the order the next list goes by", () => {
+    const empty = treeMenu("folder", [], false, undefined, false, "-created");
+    const labelsOf = entriesOf(empty).map((e) => e.label);
+    expect(labelsOf).toContain("Order by");
+    expect(labelsOf).not.toContain("Sort Items");
+    // One separator between Delete Folder and the rows after it, not two.
+    const at = empty.findIndex((row) => row !== SEPARATOR && row.label === "Delete Folder");
+    expect(empty[at + 1]).toBe(SEPARATOR);
+    expect(empty[at + 2]).not.toBe(SEPARATOR);
+    expect((empty[at + 2] as { label: string }).label).toBe("Order by");
+    const bare = treeMenu("collection", [], false, undefined, false, null);
+    expect(entriesOf(bare).map((e) => e.label)).toEqual([
+      "Create New Playlist", "Create New Intelligent Playlist", "Create New Folder", "Order by",
+    ]);
+    expect(bare.at(-1)).not.toBe(SEPARATOR);
+  });
+
+  it("lists the four orders and Manual under Order by, with the one in force ticked", () => {
+    const orderBy = (order: Parameters<typeof treeMenu>[5]) =>
+      entriesOf(treeMenu("folder", [], true, undefined, false, order)).find((e) => e.label === "Order by");
+    const none = orderBy(null);
+    expect(none?.action).toBeNull();
+    expect(none?.submenu).toBe(true);
+    expect(entriesOf(none?.items ?? []).map((e) => [e.label, e.action])).toEqual([
+      ["Name (A to Z)", "orderBy:name"],
+      ["Name (Z to A)", "orderBy:-name"],
+      ["Date created (oldest first)", "orderBy:created"],
+      ["Date created (newest first)", "orderBy:-created"],
+      ["Manual (keep no order)", "orderBy:manual"],
+    ]);
+    // The menu's wording and the status line's are the same words.
+    expect(entriesOf(none?.items ?? []).slice(0, 4).map((e) => e.label.replace(/^./, (first) => first.toLowerCase()))).toEqual(
+      (["name", "-name", "created", "-created"] as const).map((order) => ORDER_WORDS[order]),
+    );
+    const ticks = (order: Parameters<typeof treeMenu>[5]) => entriesOf(orderBy(order)?.items ?? []).map((e) => e.checked === true);
+    expect(ticks(null)).toEqual([false, false, false, false, true]);
+    expect(ticks("name")).toEqual([true, false, false, false, false]);
+    expect(ticks("-name")).toEqual([false, true, false, false, false]);
+    expect(ticks("created")).toEqual([false, false, true, false, false]);
+    expect(ticks("-created")).toEqual([false, false, false, true, false]);
+    // The separator before Manual.
+    expect(none?.items?.at(-2)).toBe(SEPARATOR);
+  });
+
+  it("makes Order by a write: live over a library that can be written, greyed over one that cannot", () => {
+    const sub = entriesOf(treeMenu("folder", [], true, undefined, false, null)).find((e) => e.label === "Order by");
+    expect(enabled(sub ?? { label: "", action: null }, OPEN)).toBe(true);
+    expect(enabled(sub ?? { label: "", action: null }, { ...OPEN, readOnly: true })).toBe(false);
+    for (const choice of entriesOf(sub?.items ?? [])) {
+      expect(enabled(choice, OPEN), choice.label).toBe(true);
+      expect(enabled(choice, { ...OPEN, readOnly: true }), choice.label).toBe(false);
+    }
   });
 
   it("is rekordbox's own list over a playlist, in its own order, less the cloud", () => {

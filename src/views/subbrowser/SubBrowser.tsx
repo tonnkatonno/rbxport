@@ -44,7 +44,7 @@ export type SubTreeProps = Pick<
   "dragging" | "onDropTracks" | "draggingToDevice" | "onDropTracksOnDevice" | "onExport" | "exportDevices" | "onExportFile" | "onCreatePlaylist" | "onCreateFolder"
   | "onDeleteNode" | "onRenameNode" | "onMoveNode" | "onDropFiles" | "onExpand" | "showCounts"
   | "onOpenSync" | "onCreateSmartPlaylist" | "onEditSmartPlaylist" | "onAddArtwork"
-  | "onAddToShortcut" | "onSortItems" | "onEjectDevice" | "ejectingDeviceId" | "deviceBusy"
+  | "onAddToShortcut" | "onSortItems" | "onOrderItems" | "folderOrders" | "onEjectDevice" | "ejectingDeviceId" | "deviceBusy"
   | "readOnly"
 >;
 

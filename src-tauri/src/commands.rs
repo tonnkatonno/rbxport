@@ -3928,8 +3928,10 @@ pub async fn move_playlist<R: tauri::Runtime>(
     parent: String,
     index: Option<usize>,
 ) -> AppResult<EditHistoryDto> {
+    let kept_orders = Arc::clone(&state);
     recorded_edit(app, state, "move_playlist", Touched::Playlists, "Move Playlist", move |w| {
-        w.move_with_undo(&id, &parent, index).map(|(_, edit)| LibraryEdit::MovePlaylist(edit))
+        // Into a folder kept in an order, the list goes where the order puts it, and Undo is told where that is.
+        crate::folder_order::move_keeping_orders(&kept_orders, w, &id, &parent, index).map(LibraryEdit::MovePlaylist)
     }).await
 }
 
@@ -3944,9 +3946,12 @@ pub(crate) async fn move_playlist_to<R: tauri::Runtime>(
 ) -> AppResult<Option<String>> {
     let went = Arc::new(parking_lot::Mutex::new(None::<String>));
     let kept = Arc::clone(&went);
+    let kept_orders = Arc::clone(&state);
     recorded_edit(app, state, "move_playlist", Touched::Playlists, "Move Playlist", move |w| {
         let parent = place.make(w)?;
-        let (_, edit) = w.move_with_undo(&id, parent.as_deref().unwrap_or(rbl_db::write::ROOT), index)?;
+        let edit = crate::folder_order::move_keeping_orders(
+            &kept_orders, w, &id, parent.as_deref().unwrap_or(rbl_db::write::ROOT), index,
+        )?;
         *kept.lock() = parent;
         Ok(LibraryEdit::MovePlaylist(edit))
     }).await?;

@@ -7,6 +7,7 @@
  * ones a given selection cannot do — a menu that is half the length of the
  * real one is a menu people have to relearn later.
  */
+import type { FolderOrder } from "@/ipc/types";
 
 /**
  * What an entry does, or `null` for one that is only drawn.
@@ -74,7 +75,12 @@ export type TreeAction =
   | "untagTracks"
   /** This app's own: an intelligent playlist of the newest tracks, newest first. */
   | "createNewestPlaylist"
-  | "sortItems";
+  | "sortItems"
+  /**
+   * This app's own: Order by on a folder or the Playlists heading. A folder is put in the order and kept in it as lists come
+   * and go; `manual` stops keeping it in any.
+   */
+  | `orderBy:${FolderOrder | "manual"}`;
 
 /** The deck's ≡ menu: the choices it changes, and the one thing it does. */
 export type DeckAction =
@@ -287,6 +293,10 @@ export const MISSING_TRACK_MENU: readonly MenuRow<TrackAction>[] = [
  * below a folder or in a playlist (Add My Tag to All Tracks, and taking it off
  * again), and Create Newest Tracks Playlist, which is on the Playlists heading
  * as well. Left out, the menu is rekordbox's alone.
+ *
+ * `order` is the same kind of row, on a folder and on the Playlists heading: Order by, with the four orders (by name, by the
+ * day a list was made, either way round) and Manual. It says which one is in force, `null` for none; left out, the row is
+ * not drawn. It is there on an empty folder too, because it is also the order the next list made in it goes by.
  */
 export function treeMenu(
   kind: "playlist" | "smartPlaylist" | "folder" | "collection",
@@ -294,6 +304,7 @@ export function treeMenu(
   hasChildren = true,
   tagging?: boolean,
   own = false,
+  order?: FolderOrder | null,
 ): readonly MenuRow<TreeAction>[] {
   const newest: MenuEntry<TreeAction> = { label: "Create Newest Tracks Playlist", action: "createNewestPlaylist" };
   const ownRows: MenuRow<TreeAction>[] = own
@@ -311,7 +322,10 @@ export function treeMenu(
   // when `BrowseTreeViewItem::hasSubItem` @0x10011b3d0 is true, between
   // Delete Folder (Delete All on the heading) and Add To Shortcut, on both
   // menus].
-  const sortRows: MenuRow<TreeAction>[] = hasChildren ? [{ label: "Sort Items", action: "sortItems" }, SEPARATOR] : [];
+  // Order by is the fork's own, and goes under Sort Items: the same thing once, and then for good.
+  const orderRows: MenuRow<TreeAction>[] = order === undefined ? [] : [orderByRow(order)];
+  const sortedRows: MenuRow<TreeAction>[] = [...(hasChildren ? [{ label: "Sort Items", action: "sortItems" as const }] : []), ...orderRows];
+  const sortRows: MenuRow<TreeAction>[] = sortedRows.length > 0 ? [...sortedRows, SEPARATOR] : [];
   // `Export Playlist` and `Export Folder` list the connected drives and write
   // to the one chosen; there is no folder picker behind them [OBS rekordbox 7
   // on Windows, Winrig 2026-10-08, issue #142: the submenu held one row,
@@ -326,7 +340,7 @@ export function treeMenu(
       { label: "Create New Playlist", action: "createPlaylist" },
       { label: "Create New Intelligent Playlist", action: "createSmartPlaylist" },
       { label: "Create New Folder", action: "createFolder" },
-      ...(hasChildren ? [SEPARATOR, { label: "Sort Items", action: "sortItems" as const }] : []),
+      ...(sortedRows.length > 0 ? [SEPARATOR, ...sortedRows] : []),
       ...(own ? [SEPARATOR, newest] : []),
     ];
   }
@@ -391,6 +405,37 @@ export function treeMenu(
     ]),
     ...ownRows,
   ];
+}
+
+/** The orders a folder can be kept in, in the words the status line uses ("Ordered Fresh by name (A to Z)"); the menu capitalises them. */
+export const ORDER_WORDS: Readonly<Record<FolderOrder, string>> = {
+  name: "name (A to Z)",
+  "-name": "name (Z to A)",
+  created: "date created (oldest first)",
+  "-created": "date created (newest first)",
+};
+
+/** The order of the Order by submenu's rows. */
+const ORDER_CHOICES: readonly FolderOrder[] = ["name", "-name", "created", "-created"];
+
+/** Order by: the orders, with the one in force ticked, and Manual (no order kept) ticked when there is none. */
+function orderByRow(current: FolderOrder | null): MenuEntry<TreeAction> {
+  return {
+    label: "Order by",
+    action: null,
+    submenu: true,
+    items: [
+      ...ORDER_CHOICES.map(
+        (order): MenuEntry<TreeAction> => ({
+          label: ORDER_WORDS[order].replace(/^./, (first) => first.toUpperCase()),
+          action: `orderBy:${order}`,
+          checked: current === order,
+        }),
+      ),
+      SEPARATOR,
+      { label: "Manual (keep no order)", action: "orderBy:manual", checked: current === null },
+    ],
+  };
 }
 
 /** What the Devices tree's menus do over a stick's own playlists. */
@@ -637,7 +682,7 @@ export function enabled<A extends string>(
   // clicked.
   if (entry.items && entry.action === null) return entriesOf(entry.items).some((row) => enabled(row, context));
   if (entry.action === null) return false;
-  if (context.readOnly && (WRITES.has(entry.action) || entry.action.startsWith("addToPlaylist:") || entry.action.startsWith("deviceAddToPlaylist:"))) return false;
+  if (context.readOnly && (WRITES.has(entry.action) || entry.action.startsWith("addToPlaylist:") || entry.action.startsWith("deviceAddToPlaylist:") || entry.action.startsWith("orderBy:"))) return false;
   if (context.loose === true && entry.needs !== "loose" && entry.needs !== "file" && entry.importsLoose !== true) {
     return entry.action.startsWith("loadPlayer");
   }
@@ -677,7 +722,9 @@ export function trackMenuFor(
   // [ASSUME: the capture is over a playlist].
   // In the Explorer, rekordbox draws no Convert Memory Cues to Hot Cues row,
   // over an imported file or a loose one [OBS 7, Winrig 2026-10-08].
-  options: { tagList?: boolean; explorer?: boolean; double?: DoubleMenu; transition?: DoubleMenu } = {},
+  // `partnerCount` is how many partners the two Calculate entries ask for (Preferences › Advanced › Double Possibilities):
+  // it is in their labels.
+  options: { tagList?: boolean; explorer?: boolean; double?: DoubleMenu; transition?: DoubleMenu; partnerCount?: number } = {},
 ): readonly MenuRow<TrackAction>[] {
   const every: MenuRow<TrackAction>[] = [
     { label: "Load track to player 1", action: "loadPlayer1" },
@@ -700,9 +747,15 @@ export function trackMenuFor(
   return rows.map((row) => {
     if (row === SEPARATOR) return row;
     if (row.label === "Load" && decks.length > 0) return { ...row, items: decks };
-    if (row.action === "doublePartners") return { ...row, items: doubleRows(options.double ?? { status: "idle" }) };
+    if (row.action === "doublePartners") {
+      return { ...row, label: partnerLabel("double", options.partnerCount), items: doubleRows(options.double ?? { status: "idle" }) };
+    }
     if (row.action === "transitionPartners") {
-      return { ...row, items: doubleRows(options.transition ?? { status: "idle" }, "transition") };
+      return {
+        ...row,
+        label: partnerLabel("transition", options.partnerCount),
+        items: doubleRows(options.transition ?? { status: "idle" }, "transition"),
+      };
     }
     if (row.label === "Add To Playlist" && lists.length > 0) return { ...row, items: lists };
     if (row.label === "Export Track" && sticks.length > 0) return { ...row, items: sticks };
@@ -741,10 +794,18 @@ export type DoubleMenu =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "failed"; message: string }
-  /** The partners, best first; `note` says what else there is to know (nothing found, tracks the library lacks). */
-  | { status: "list"; partners: readonly DoubleMenuPartner[]; note?: string }
+  /**
+   * The partners, best first; `note` says what else there is to know (nothing found, tracks the library lacks), and `narrowing`
+   * that the searcher kept to the playlists its review is narrowed to.
+   */
+  | { status: "list"; partners: readonly DoubleMenuPartner[]; note?: string; narrowing?: string }
   /** One of them is picked: which player does it go to? */
   | { status: "where"; partner: DoubleMenuPartner; targets: readonly DoubleMenuTarget[] };
+
+/** The label of a Calculate entry: how many partners it asks for, ten unless Preferences say otherwise. */
+export function partnerLabel(kind: PartnerKind, count = 10): string {
+  return `Calculate ${count} Best ${kind === "transition" ? "Transition" : "Double"} Possibilities`;
+}
 
 /** A partner's name as the list shows it. */
 export function doublePartnerName(partner: Pick<DoubleMenuPartner, "title" | "artist">): string {
@@ -800,8 +861,11 @@ export function doubleRows(menu: DoubleMenu, kind: PartnerKind = "double"): read
         tip: partner.tip,
         keepOpen: true,
       }));
-      if (menu.note) rows.push(SEPARATOR, { label: menu.note, action: null, tip: menu.note });
-      return rows.length > 0 ? rows : [{ label: kind === "transition" ? "No transition found" : "No partner found", action: null }];
+      // Nothing found says so first, and then why: the searcher's reason, or the narrowing that left nothing to offer.
+      if (rows.length === 0) rows.push({ label: kind === "transition" ? "No transition found" : "No partner found", action: null });
+      const extra = [menu.narrowing, menu.note].filter((text): text is string => text !== undefined && text !== "");
+      if (extra.length > 0) rows.push(SEPARATOR, ...extra.map((text): MenuEntry<TrackAction> => ({ label: text, action: null, tip: text })));
+      return rows;
     }
     case "where":
       return [

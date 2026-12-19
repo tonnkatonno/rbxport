@@ -442,14 +442,16 @@ fn player_cue_edit(state: &AppState, track: &str, cue: &rbl_db::write::PlayerCue
 }
 
 impl StateSource {
-    /// The ten best tracks the searcher names for `seed` as `kind` says, as ids of this library; none when it is not running.
+    /// The best tracks the searcher names for `seed` as `kind` says, as ids of this library, as many as the user chose a list to
+    /// hold and from the part of the library the user chose; none when it is not running.
     fn partners(&self, seed: u32, kind: crate::double_partners::Kind) -> Vec<u32> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
         let Ok(library) = state.library() else { return Vec::new() };
         if !crate::double_partners::listening() {
             return Vec::new();
         }
-        crate::double_partners::partner_ids(&library, seed, 10, kind)
+        let settings = *state.double_settings.lock();
+        crate::double_partners::partner_ids(&library, seed, kind, settings)
     }
 
     /// A write to the history tree for a player, then the histories read

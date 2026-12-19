@@ -38,6 +38,7 @@ mod device_library;
 mod link;
 mod player_tag;
 mod newest_first;
+mod folder_order;
 mod local_api;
 mod rx3_link;
 mod network_labels;
@@ -657,6 +658,7 @@ pub fn run() {
             sync_window::open_sync_window,
             double_partners::double_partners,
             double_partners::transition_partners,
+            double_partners::set_double_settings,
             next_window::open_next_window,
             next_window::suggest_next,
             next_window::build_next,
@@ -676,6 +678,8 @@ pub fn run() {
             commands::export_tracks_to_device,
             player_tag::set_player_tag_playlist,
             newest_first::set_newest_first_playlists,
+            folder_order::set_folder_orders,
+            folder_order::order_playlist_items,
             stems::generate_stems,
             stems::cancel_stems,
             stems::remove_stems,

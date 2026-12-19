@@ -393,3 +393,84 @@ describe("TreeView rows of this app's own", () => {
     expect(row("Create Newest Tracks Playlist")).toBeUndefined();
   });
 });
+
+describe("TreeView Order by", () => {
+  const heading: TreeNode = { id: "playlists", name: "Playlists", kind: "collection", depth: 0, expanded: true };
+  const folder: TreeNode = { id: "900010", name: "Fresh", kind: "folder", depth: 1, childCount: 2 };
+  const list: TreeNode = { id: "900011", name: "Set", kind: "playlist", depth: 2, childCount: 1 };
+  const nodes = [heading, folder, list];
+  const openMenu = (kind: string, name: string) => {
+    const target = [...host.querySelectorAll(`[data-kind='${kind}']`)].find((element) => element.textContent?.includes(name));
+    act(() => { target?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 8, clientY: 8 })); });
+  };
+  const row = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((item) => item.textContent?.includes(label));
+  /** The submenu's rows, each with whether it is ticked. */
+  const choices = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+    .map((item) => [item.textContent ?? "", item.getAttribute("aria-checked") === "true"] as const);
+  const choose = (label: string) => act(() => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')]
+    .find((item) => item.textContent === label)?.click());
+
+  it("puts a folder in an order from its menu, and says which one is chosen", () => {
+    const ordered = vi.fn();
+    act(() => root.render(<TreeView nodes={nodes} selectedId={folder.id} onSelect={() => {}}
+      onOrderItems={ordered} folderOrders={{ "900010": "-created" }} />));
+    openMenu("folder", "Fresh");
+    act(() => row("Order by")?.click());
+    expect(choices()).toEqual([
+      ["Name (A to Z)", false],
+      ["Name (Z to A)", false],
+      ["Date created (oldest first)", false],
+      ["Date created (newest first)", true],
+      ["Manual (keep no order)", false],
+    ]);
+    choose("Name (A to Z)");
+    expect(ordered).toHaveBeenLastCalledWith(folder, "name", false);
+
+    openMenu("folder", "Fresh");
+    act(() => row("Order by")?.click());
+    choose("Date created (oldest first)");
+    expect(ordered).toHaveBeenLastCalledWith(folder, "created", false);
+    openMenu("folder", "Fresh");
+    act(() => row("Order by")?.click());
+    choose("Manual (keep no order)");
+    expect(ordered).toHaveBeenLastCalledWith(folder, "manual", false);
+    expect(ordered).toHaveBeenCalledTimes(3);
+  });
+
+  it("ticks Manual for a folder that is kept in no order, and reads another folder's order for another folder", () => {
+    act(() => root.render(<TreeView nodes={nodes} selectedId={folder.id} onSelect={() => {}}
+      onOrderItems={() => {}} folderOrders={{ "999": "name" }} />));
+    openMenu("folder", "Fresh");
+    act(() => row("Order by")?.click());
+    expect(choices().filter(([, ticked]) => ticked)).toEqual([["Manual (keep no order)", true]]);
+  });
+
+  it("reads the Playlists heading's order under the top of the tree, and hands the heading itself to the handler", () => {
+    const ordered = vi.fn();
+    act(() => root.render(<TreeView nodes={nodes} selectedId={heading.id} onSelect={() => {}}
+      onOrderItems={ordered} folderOrders={{ [TREE_ROOT]: "-name" }} />));
+    openMenu("collection", "Playlists");
+    act(() => row("Order by")?.click());
+    expect(choices().filter(([, ticked]) => ticked)).toEqual([["Name (Z to A)", true]]);
+    choose("Date created (newest first)");
+    expect(ordered).toHaveBeenCalledWith(heading, "-created", false);
+  });
+
+  it("leaves the menu as it was where nothing takes the choice, and over a playlist", () => {
+    act(() => root.render(<TreeView nodes={nodes} selectedId={folder.id} onSelect={() => {}} />));
+    openMenu("folder", "Fresh");
+    expect(row("Order by")).toBeUndefined();
+    expect(row("Sort Items")).toBeDefined();
+    act(() => root.render(<TreeView nodes={nodes} selectedId={list.id} onSelect={() => {}} onOrderItems={() => {}} />));
+    openMenu("playlist", "Set");
+    expect(row("Order by")).toBeUndefined();
+  });
+
+  it("greys Order by while the library is read-only", () => {
+    act(() => root.render(<TreeView nodes={nodes} selectedId={folder.id} onSelect={() => {}} readOnly
+      onOrderItems={() => {}} folderOrders={{}} />));
+    openMenu("folder", "Fresh");
+    expect(row("Order by")?.hasAttribute("disabled")).toBe(true);
+  });
+});

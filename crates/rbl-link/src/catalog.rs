@@ -103,13 +103,15 @@ pub trait Source: Send + Sync {
         Vec::new()
     }
     /// The ids of the tracks that go best with `seed` as a double drop, best
-    /// first, at most ten. Slow compared with the rest of the source, since it
-    /// asks another program; empty when that program cannot say.
+    /// first, as many as the user chose a list to hold ([`MAX_PARTNERS`] at
+    /// most). Slow compared with the rest of the source, since it asks
+    /// another program; empty when that program cannot say.
     fn double_partners(&self, _seed: u32) -> Vec<u32> {
         Vec::new()
     }
     /// The ids of the tracks that go best after `seed` as the next track of a
-    /// mix, best first, at most ten. Asked of the same program as
+    /// mix, best first, as many as for [`Self::double_partners`]. Asked of
+    /// the same program as
     /// [`Self::double_partners`], and as slow; empty when it cannot say.
     fn transition_partners(&self, _seed: u32) -> Vec<u32> {
         Vec::new()
@@ -183,8 +185,10 @@ const EXTRAS_FOLDER: &str = "extras";
 /// not one of ours ([`IndexCatalog::deck_list`]).
 const DOUBLE_LISTS: u32 = 0x7fff_ff00;
 const TRANSITION_LISTS: u32 = 0x7fff_fe00;
-/// How many partners a player is shown.
-const PARTNERS_SHOWN: usize = 10;
+/// The most partners a list made for a player holds. How many it does hold is
+/// the user's choice, which the source applies when it answers; this is only
+/// the limit of what the searcher can send, so a source that sends more is cut.
+pub const MAX_PARTNERS: usize = 50;
 
 /// What a list made for a player holds: the tracks that go best with the one
 /// it holds as a double drop, or the ones that go best after it.
@@ -1322,7 +1326,7 @@ impl IndexCatalog {
         ids.into_iter()
             .filter(|&id| id != seed)
             .filter_map(|id| library.row_of_id(u64::from(id)))
-            .take(PARTNERS_SHOWN)
+            .take(MAX_PARTNERS)
             .collect()
     }
 
@@ -2973,14 +2977,16 @@ mod tests {
     }
 
     #[test]
-    fn a_list_made_for_a_player_is_cut_to_ten() {
+    fn a_list_made_for_a_player_holds_what_the_source_gives_up_to_fifty() {
         let tracks: Vec<TestTrack> =
-            (100..115).map(|id| TestTrack { id, title: "T", ..TestTrack::default() }).collect();
-        let partners: Vec<u32> = (101..115).collect();
-        // The library's only list is the folder, so its id is 1000 and the player's list follows the same rule.
-        let (c, _) = decked_over(library_from(&tracks), &[(3, 100)], &[(100, &partners)], &[]);
+            (100..170).map(|id| TestTrack { id, title: "T", ..TestTrack::default() }).collect();
+        // The length is the user's to choose and is applied where the answer is made; the list shows all of it,
+        // numbered from 1, and cuts only what no searcher sends.
+        let few: Vec<u32> = (101..115).collect();
+        let many: Vec<u32> = (101..170).collect();
+        let (c, _) = decked_over(library_from(&tracks), &[(3, 100)], &[(100, &few)], &[(100, &many)]);
         let rows = playlist_tracks(&c, DOUBLE_LISTS + 3);
-        assert_eq!(ids(&rows), (101..111).collect::<Vec<u32>>());
+        assert_eq!(ids(&rows), (101..115).collect::<Vec<u32>>(), "fourteen are not cut to ten");
         let numbered: Vec<u32> = rows
             .iter()
             .map(|row| match row {
@@ -2988,7 +2994,9 @@ mod tests {
                 _ => 0,
             })
             .collect();
-        assert_eq!(numbered, (1..=10).collect::<Vec<u32>>());
+        assert_eq!(numbered, (1..=14).collect::<Vec<u32>>());
+        let rows = playlist_tracks(&c, TRANSITION_LISTS + 3);
+        assert_eq!(ids(&rows), (101..151).collect::<Vec<u32>>(), "sixty-nine are cut to the fifty the searcher can send");
     }
 
     #[test]

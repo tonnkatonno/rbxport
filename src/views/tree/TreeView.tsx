@@ -10,7 +10,7 @@ import { TREE_SEARCH_OPTIONS } from "@/lib/search";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { TREE_ROOT, type TreeNode } from "@/ipc/types";
+import { TREE_ROOT, type FolderOrder, type TreeNode } from "@/ipc/types";
 import styles from "./TreeView.module.css";
 import { DeviceIcon, EjectIcon, FolderIcon, HistoryIcon, ListIcon, NoteIcon, SmartListIcon } from "@/components/icons";
 import { ContextMenu } from "@/components/ContextMenu";
@@ -455,6 +455,13 @@ export interface TreeViewProps {
    */
   onSortItems?: (folder: TreeNode, searching?: boolean) => void;
   /**
+   * Order by on a folder or the Playlists heading: its children put in an order now, and kept in it as lists are made, moved
+   * in or renamed there; `manual` stops keeping it in any (what it holds stays as it is). `searching` as for Sort Items.
+   */
+  onOrderItems?: (folder: TreeNode, order: FolderOrder | "manual", searching?: boolean) => void;
+  /** The folders kept in an order, by folder id (`TREE_ROOT` for the Playlists heading): the choice the Order by submenu ticks. */
+  folderOrders?: Readonly<Record<string, FolderOrder>>;
+  /**
    * Whether the tree's search field holds a query, each time that changes:
    * Sort Items started from a key or the menu bar refuses over a searched
    * tree as the menu's does.
@@ -501,7 +508,7 @@ export const TreeView = memo(function TreeView({
   onCreatePlaylist, onCreateFolder, onDeleteNode, onRenameNode, onMoveNode, readOnly = false,
   onExpand, showCounts = false, onOpenSync,
   initialExpansion, onExpansionChange,
-  onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onSearchingChange,
+  onCreateSmartPlaylist, onEditSmartPlaylist, onAddArtwork, onAddToShortcut, onSortItems, onOrderItems, folderOrders, onSearchingChange,
   tagPlaylistId = null, onTagFromPlayers, onTagTracks, onCreateNewestPlaylist,
   railShortcuts, onOpenShortcut, onDeleteShortcut,
   onEjectDevice, ejectingDeviceId, deviceBusy = false,
@@ -891,12 +898,17 @@ export const TreeView = memo(function TreeView({
             childrenOf(nodes, menu.node.kind === "collection" ? TREE_ROOT : menu.node.id).length > 0,
             onTagFromPlayers && !readOnly ? menu.node.id === tagPlaylistId : undefined,
             (onTagTracks !== undefined || onCreateNewestPlaylist !== undefined) && !readOnly,
+            onOrderItems === undefined ? undefined : (folderOrders?.[menu.node.kind === "collection" ? TREE_ROOT : menu.node.id] ?? null),
           )}
           label={menu.node.kind === "folder" ? "Folder" : menu.node.kind === "collection" ? "Playlists" : "Playlist"}
           context={{ inPlaylist: true, hasFile: true, readOnly }}
           onChoose={(action) => {
             if (action.startsWith("exportTo:")) {
               onExport?.(menu.node, action.slice("exportTo:".length));
+              return;
+            }
+            if (action.startsWith("orderBy:")) {
+              onOrderItems?.(menu.node, action.slice("orderBy:".length) as FolderOrder | "manual", searched);
               return;
             }
             switch (action) {

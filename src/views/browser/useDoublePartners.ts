@@ -5,8 +5,8 @@
  * Fork only. The entry asks the double-drop searcher, which runs next to this
  * program, for the tracks that fit the one right-clicked as a double drop, or
  * (`kind` "transition") for the ones that fit best after it; the menu shows a
- * spinner while it works and then the ten best, with their ear's percentage
- * where there is one. Picking one asks which player it goes to: a deck of this
+ * spinner while it works and then the best ones (ten unless Preferences say
+ * otherwise), with their ear's percentage where there is one. Picking one asks which player it goes to: a deck of this
  * window, or a CDJ on the link. The phases are kept here and handed to the menu
  * as data (`DoubleMenu`), so the menu itself stays a list of rows. Each entry
  * has a hook of its own, so one can be open on its list while the other has
@@ -27,8 +27,8 @@ import { errorMessage } from "@/lib/errorMessage";
 import { formatBpm } from "@/lib/format";
 import { useEventCallback } from "@/store/useEventCallback";
 
-/** How many partners the entry asks for. */
-const COUNT = 10;
+/** How many partners the entry asks for until Preferences say otherwise. */
+const DEFAULT_COUNT = 10;
 /** The most decks a layout draws. */
 const MAX_DECKS = 2;
 
@@ -48,6 +48,8 @@ export interface DoubleLinkPlayer {
 export interface DoubleDeps {
   /** Which question the entry asks: doubles unless this says "transition". */
   kind?: PartnerKind;
+  /** How many partners it asks for: Preferences › Advanced › Double Possibilities. Ten when left out. */
+  count?: number;
   /** How many decks the layout draws; the menu offers those and no others. */
   decks: number;
   /** The CDJs on the link. */
@@ -71,7 +73,7 @@ export interface DoubleState {
   reset: () => void;
 }
 
-export function useDoublePartners({ kind = "double", decks, links, onLoadDeck, onLoadLink }: DoubleDeps): DoubleState {
+export function useDoublePartners({ kind = "double", count = DEFAULT_COUNT, decks, links, onLoadDeck, onLoadLink }: DoubleDeps): DoubleState {
   const phaseRef = useRef<Phase>({ at: "idle" });
   const [phase, setPhase] = useState<Phase>(phaseRef.current);
   /** Which ask an answer belongs to: one that comes after the menu closed is dropped. */
@@ -97,14 +99,14 @@ export function useDoublePartners({ kind = "double", decks, links, onLoadDeck, o
         try {
           const backend = await getBackend();
           const result =
-            kind === "transition" ? await backend.transitionPartners(seed, COUNT) : await backend.doublePartners(seed, COUNT);
+            kind === "transition" ? await backend.transitionPartners(seed, count) : await backend.doublePartners(seed, count);
           if (ticket.current === mine) put({ at: "list", result });
         } catch (error) {
           if (ticket.current === mine) put({ at: "failed", message: errorMessage(error) });
         }
       })();
     },
-    [put, kind],
+    [put, kind, count],
   );
 
   const pick = useCallback(
@@ -155,7 +157,13 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[],
       return { status: "failed", message: phase.message };
     case "list": {
       const note = noteOf(phase.result, kind);
-      return { status: "list", partners: phase.result.partners.map(partnerOf), ...(note ? { note } : {}) };
+      const narrowing = narrowingOf(phase.result);
+      return {
+        status: "list",
+        partners: phase.result.partners.map(partnerOf),
+        ...(narrowing ? { narrowing } : {}),
+        ...(note ? { note } : {}),
+      };
     }
     case "where": {
       const partner = phase.result.partners.find((p) => p.row.id === phase.id);
@@ -165,6 +173,18 @@ function menuOf(phase: Phase, decks: number, links: readonly DoubleLinkPlayer[],
     default:
       return { status: "idle" };
   }
+}
+
+/**
+ * The line saying the list kept to the searcher's narrowing (the playlists and folders its review is narrowed to), when it did:
+ * so a short list, or one without a track the user knows, is not a mystery. Preferences › Advanced › Double Possibilities
+ * turns it off.
+ */
+function narrowingOf(result: DoublePartners): string | undefined {
+  const { narrowing } = result;
+  if (!narrowing) return undefined;
+  const lists = `${narrowing.playlists} ${narrowing.playlists === 1 ? "playlist / folder" : "playlists / folders"}`;
+  return `Narrowed to ${lists} (${narrowing.tracks.toLocaleString("en-US")} ${narrowing.tracks === 1 ? "track" : "tracks"})`;
 }
 
 /** What else the answer says: why there is nothing, or what the list leaves out. */

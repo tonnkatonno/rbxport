@@ -95,12 +95,14 @@ import { TrackFilter } from "@/views/browser/TrackFilter";
 import { EMPTY_FILTER, pruneTagPicks, toSpecFilter, type FilterState } from "@/lib/trackFilter";
 import { findTags } from "@/lib/myTags";
 import { EXTRAS_FOLDER, NOT_SHORT, ensureExtras, findInExtras, keepNewestList } from "@/lib/extras";
-import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
+import type { AnalysisResult, DeviceFormat, DeviceImportMissing, DevicePlaylistEdit, DevicePlaylistImportPlan, FilterValues, FolderOrder, LinkPeerSeen, LinkStatus, ListTotals, RelocateSearch, SmartRule, TrackLookups, UnanalysedTracks } from "@/ipc/types";
 import { statusBarListText } from "@/lib/format";
 import { autoRelocated, missingAmong, relocateSteps, relocateTracks } from "@/lib/relocate";
 import { useTooltip } from "@/store/usePreferences";
 import { useTranslation } from "@/i18n";
 import { nativeMenuLabels } from "@/lib/nativeMenu";
+import { ORDER_WORDS } from "@/lib/contextMenus";
+import { keptInNoOrder, keptInOrder, ordersOfFoldersThere } from "@/lib/folderOrders";
 
 /** The commands the shell itself registers, and so the keys it runs. */
 const SHELL_COMMANDS: ReadonlySet<Action> = new Set<Action>([
@@ -1596,6 +1598,9 @@ function AppBody() {
   // tracks are in a list and never in which order, so the order is a choice
   // of this app's, kept in its preferences and told to the backend (below).
   const newestFirst = stickDefaults.newestFirstPlaylists;
+  // The folders kept in an order, by folder id (Order by in the tree's menu): the choice is this app's, kept in its preferences and
+  // told to the backend (below), which keeps each folder in its order as lists come and go in it.
+  const folderOrders = stickDefaults.folderOrders;
   // The intelligent playlist editor: over a new rule under a node, or over
   // an existing playlist's, read from the backend first. `newest` is whether
   // the list is listed newest first.
@@ -1814,6 +1819,38 @@ function AppBody() {
     },
     [tree, write, refuse, t, viewPrefs.locale],
   );
+  // Order by on a folder or the Playlists heading (this fork's own): its children put in the order now, as Sort Items puts them in name
+  // order, and the folder marked to be kept in it, so a list made in it later goes where the order puts it, by whatever makes it,
+  // and again after a restart. Manual takes the mark off and leaves the lists where they are.
+  const orderItems = useCallback(
+    (folder: TreeNode, order: FolderOrder | "manual", searching = false) => {
+      const parent = folder.kind === "collection" ? TREE_ROOT : folder.id;
+      const where = folder.kind === "collection" ? "Playlists" : folder.name;
+      if (order === "manual") {
+        if (folderOrders[parent] === undefined) return;
+        prefs.update("djSystem", { folderOrders: keptInNoOrder(folderOrders, parent) });
+        report(`${where} is no longer kept in an order.`);
+        return;
+      }
+      if (searching) {
+        refuse(t("Playlist cannot be edited or deleted while searching."));
+        return;
+      }
+      const kept = keptInOrder(folderOrders, parent, order);
+      prefs.update("djSystem", { folderOrders: kept });
+      const said = `Ordered ${where} by ${ORDER_WORDS[order]}; lists made in it go where that order puts them.`;
+      write(async (backend) => {
+        // The backend knows the mark before the write is made, whatever the effect below does with the same news.
+        await backend.setFolderOrders(kept, viewPrefs.locale);
+        if (childrenOf(tree, parent).length < 2) return said;
+        const history = await backend.edits.orderItems(parent, order, viewPrefs.locale);
+        setEditHistory(history);
+        setLibraryEditHistory(history.undoLabel, history.redoLabel);
+        return said;
+      });
+    },
+    [tree, write, refuse, report, t, prefs, folderOrders, viewPrefs.locale],
+  );
   // Playlist › Sort Items (0x500d) from a key or the menu bar: the folder
   // selected in the tree, as rekordbox's command acts on the tree's
   // selection.
@@ -1875,6 +1912,25 @@ function AppBody() {
   useEffect(() => {
     void (async () => (await getBackend()).setNewestFirstPlaylists(newestFirst))();
   }, [newestFirst]);
+  // How long the lists of Double and Transition Possibilities are, and whether they keep to the searcher's narrowing, are told to
+  // the backend likewise: the lists over LINK are made there, and so is what the right-click menu is not asked for.
+  const partnerListLength = stickDefaults.partnerListLength;
+  const partnersNarrowed = stickDefaults.partnersNarrowed;
+  useEffect(() => {
+    void (async () => (await getBackend()).setDoubleSettings(partnerListLength, partnersNarrowed))();
+  }, [partnerListLength, partnersNarrowed]);
+  // And the folders kept in an order, with the language their names are compared in: a list made in one by the searcher or over LINK
+  // is put where the order puts it there, with this window not even open on it.
+  useEffect(() => {
+    void (async () => (await getBackend()).setFolderOrders(folderOrders, viewPrefs.locale))();
+  }, [folderOrders, viewPrefs.locale]);
+  // Folders deleted since, or in a library that is not the one they were marked in, leave marks that name nothing: they go, once the
+  // tree is the library's own and not the copy kept from last time. The Playlists heading is always there.
+  useEffect(() => {
+    if (!sessionReady) return;
+    const alive = ordersOfFoldersThere(folderOrders, tree);
+    if (alive !== folderOrders) prefs.update("djSystem", { folderOrders: { ...alive } });
+  }, [sessionReady, tree, folderOrders, prefs]);
   // Playlists deleted since, or in a library that is not the one they were
   // marked in, leave marks that name nothing: they go, once the tree is the
   // library's own and not the copy kept from last time.
@@ -3300,6 +3356,7 @@ function AppBody() {
     showCounts: viewPrefs.playlistCounts, onOpenSync: openSyncManager,
     onCreateSmartPlaylist: createSmartPlaylistIn, onEditSmartPlaylist: editSmartPlaylist,
     onAddArtwork: addPlaylistArtwork, onAddToShortcut: addToShortcut, onSortItems: sortItems,
+    onOrderItems: orderItems, folderOrders,
     tagPlaylistId: tagPlaylist, onTagFromPlayers: tagFromPlayers,
     onTagTracks: openTagDialog, onCreateNewestPlaylist: createNewestPlaylistIn,
     onEjectDevice: (node: TreeNode) => { void ejectDeviceFromTree(node); },
@@ -3308,7 +3365,7 @@ function AppBody() {
     draggedTracks, addDraggedTo, exportDraggedTo, readOnly, importDroppedFilesTo, exportPlaylist, menuDevices, exportPlaylistFile,
     createPlaylistIn, createFolderIn, deleteNode, renameNode, moveNode, expandNode,
     viewPrefs.playlistCounts, openSyncManager, createSmartPlaylistIn, editSmartPlaylist, openTagDialog, createNewestPlaylistIn,
-    addPlaylistArtwork, addToShortcut, sortItems, ejectDeviceFromTree, ejectingDeviceId, syncing,
+    addPlaylistArtwork, addToShortcut, sortItems, orderItems, folderOrders, ejectDeviceFromTree, ejectingDeviceId, syncing,
     exportRunning, tagPlaylist, tagFromPlayers,
   ]);
   const subList = useMemo(() => ({
@@ -3536,6 +3593,8 @@ function AppBody() {
           onTagTracks={openTagDialog}
           onCreateNewestPlaylist={createNewestPlaylistIn}
           onSortItems={sortItems}
+          onOrderItems={orderItems}
+          folderOrders={folderOrders}
           onSearchingChange={setTreeSearching}
           railShortcuts={railShortcuts}
           onOpenShortcut={openShortcut}

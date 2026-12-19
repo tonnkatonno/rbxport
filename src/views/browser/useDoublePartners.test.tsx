@@ -27,7 +27,7 @@ const partner = (id: string, fit: number | null): DoublePartner => ({
   row: row(id, `Title ${id}`, `Artist ${id}`), fit, score: 91.2, keyDistance: 1, bpmDiffPct: 0.57,
 });
 const answer = (over: Partial<DoublePartners> = {}): DoublePartners => ({
-  seed: "10", partners: [partner("20", 87.4), partner("30", null)], issue: null, proPending: false, missing: 0, ...over,
+  seed: "10", partners: [partner("20", 87.4), partner("30", null)], issue: null, proPending: false, missing: 0, narrowing: null, ...over,
 });
 
 function Probe(props: DoubleDeps) {
@@ -205,6 +205,62 @@ describe("Calculate 10 Best Double Possibilities", () => {
     expect(latest.menu.status === "list" && latest.menu.note).toBeUndefined();
   });
 
+  it("asks for as many as Preferences say, ten when it is not told", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps({ count: 25 }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(doublePartners).toHaveBeenLastCalledWith("10", 25);
+    // The list length changes while the window is open: the next ask uses it.
+    act(() => latest.reset());
+    render(deps({ count: 3 }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(doublePartners).toHaveBeenLastCalledWith("10", 3);
+    act(() => latest.reset());
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(doublePartners).toHaveBeenLastCalledWith("10", 10);
+  });
+
+  it("says when the list kept to the searcher's narrowing, in a line of its own above the rest", async () => {
+    doublePartners.mockResolvedValueOnce(answer({ narrowing: { playlists: 6, tracks: 3455 }, missing: 2 }));
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.narrowing).toBe("Narrowed to 6 playlists / folders (3,455 tracks)");
+    expect(latest.menu.status === "list" && latest.menu.note).toBe("2 more not in this library");
+
+    act(() => latest.reset());
+    doublePartners.mockResolvedValueOnce(answer({ narrowing: { playlists: 1, tracks: 1 } }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && latest.menu.narrowing).toBe("Narrowed to 1 playlist / folder (1 track)");
+
+    // The whole library in play: nothing to say.
+    act(() => latest.reset());
+    doublePartners.mockResolvedValueOnce(answer({ narrowing: null }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu.status === "list" && "narrowing" in latest.menu).toBe(false);
+  });
+
+  it("keeps the narrowing line when the narrowing left nothing to offer", async () => {
+    doublePartners.mockResolvedValueOnce(
+      answer({ partners: [], narrowing: { playlists: 2, tracks: 40 }, issue: "nothing in the narrowing fits" }),
+    );
+    render(deps());
+    act(() => latest.start("10"));
+    await settle();
+    expect(latest.menu).toEqual({
+      status: "list",
+      partners: [],
+      narrowing: "Narrowed to 2 playlists / folders (40 tracks)",
+      note: "nothing in the narrowing fits",
+    });
+  });
+
   it("puts what else the answer says under the list: why there is nothing, what the library lacks", async () => {
     doublePartners.mockResolvedValueOnce(answer({ partners: [], issue: "the seed has no key or BPM" }));
     render(deps());
@@ -256,6 +312,15 @@ describe("Calculate 10 Best Transition Possibilities", () => {
     act(() => latest.start("10"));
     await settle();
     expect(latest.menu).toEqual({ status: "list", partners: [], note: "the seed has no key or BPM" });
+  });
+
+  it("asks for as many transitions as Preferences say", async () => {
+    transitionPartners.mockResolvedValue(answer({ partners: [partner("20", null)] }));
+    render(deps({ kind: "transition", count: 40 }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(transitionPartners).toHaveBeenCalledWith("10", 40);
+    expect(doublePartners).not.toHaveBeenCalled();
   });
 
   it("still asks for doubles when it is not told otherwise, and says nothing about transitions", async () => {

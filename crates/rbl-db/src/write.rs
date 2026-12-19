@@ -567,6 +567,19 @@ pub struct PlaylistMove {
     after_index: usize,
 }
 
+/// A child of a folder, as an order of the folder compares it: what rekordbox's
+/// Sort Items looks at (the name) and what the library also keeps of every
+/// playlist and folder (the moment it was made).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildInfo {
+    pub id: String,
+    /// The name; empty when the row has none.
+    pub name: String,
+    /// `created_at` as the library stores it (`2026-02-24 00:53:12.292 +00:00`, or an
+    /// older row's local offset); empty when the row has none.
+    pub created: String,
+}
+
 /// One Sort Items: a folder's children in the order they had and the order
 /// the sort gave them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1468,6 +1481,16 @@ impl Writer {
         }))
     }
 
+    /// `edit`, with where the list is now as the place the move left it in. For a move that something has followed: a move into a
+    /// folder this app keeps in an order is followed by the folder being put in that order, which can leave the list at another
+    /// index than the one it was put at, and Undo checks that the list is where the move left it.
+    pub fn settled_move(&self, mut edit: PlaylistMove) -> Result<PlaylistMove> {
+        let (parent, index) = self.playlist_position(&edit.id)?;
+        edit.after_parent = parent;
+        edit.after_index = index;
+        Ok(edit)
+    }
+
     /// Moves a playlist back where it was, refused as a
     /// [`DbError::Conflict`] unless it is still where the move put it: a
     /// move rewrites the order of its siblings, so one moved, made or
@@ -1522,25 +1545,41 @@ impl Writer {
         parent: &str,
         mut compare: impl FnMut(&str, &str) -> std::cmp::Ordering,
     ) -> Result<(Changed, PlaylistSort)> {
+        self.order_children_with_undo(parent, |a, b| compare(&a.name, &b.name))
+    }
+
+    /// [`Self::sort_children_with_undo`] for an order that looks at more than
+    /// the name: `compare` gets both children, with the moment each was made.
+    /// A fork's Order by uses it (the day a list was made, newest first),
+    /// and keeps a folder in that order as lists come and go.
+    ///
+    /// Stable: children that compare equal keep the places they had.
+    pub fn order_children_with_undo(
+        &mut self,
+        parent: &str,
+        mut compare: impl FnMut(&ChildInfo, &ChildInfo) -> std::cmp::Ordering,
+    ) -> Result<(Changed, PlaylistSort)> {
         self.prepare()?;
         let stamp = time::now();
         let tx = self.library.connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         refuse_unless_folder(&tx, parent)?;
         let mut stmt = tx.prepare(
-            "SELECT ID, COALESCE(Name, '') FROM djmdPlaylist
+            "SELECT ID, COALESCE(Name, ''), COALESCE(created_at, '') FROM djmdPlaylist
              WHERE ParentID = ?1 AND rb_local_deleted = 0
              ORDER BY Seq, ID",
         )?;
-        let children: Vec<(String, String)> = stmt
-            .query_map(params![parent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        let children: Vec<ChildInfo> = stmt
+            .query_map(params![parent], |r| {
+                Ok(ChildInfo { id: r.get(0)?, name: r.get(1)?, created: r.get(2)? })
+            })?
             .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
-        let before: Vec<String> = children.iter().map(|(id, _)| id.clone()).collect();
+        let before: Vec<String> = children.iter().map(|child| child.id.clone()).collect();
         let mut sorted = children;
-        // Stable: equal names keep their places.
-        sorted.sort_by(|(_, a), (_, b)| compare(a, b));
-        let after: Vec<String> = sorted.into_iter().map(|(id, _)| id).collect();
+        // Stable: children that compare equal keep their places.
+        sorted.sort_by(|a, b| compare(a, b));
+        let after: Vec<String> = sorted.into_iter().map(|child| child.id).collect();
         let edit = PlaylistSort { parent: parent.to_owned(), before, after };
         if edit.is_empty() {
             return Ok((Changed { rows: 0, usn: 0 }, edit));
@@ -1588,6 +1627,20 @@ impl Writer {
         let changed = write_child_order(&tx, parent, order, &stamp)?;
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// The live children of `parent` as `(id, name)`, in tree order; none when
+    /// `parent` is not a folder there is. What a fork's Order by compares before and
+    /// after a write, to see whether a list came, went or was renamed.
+    pub fn child_names(&self, parent: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self.library.connection().prepare(
+            "SELECT ID, COALESCE(Name, '') FROM djmdPlaylist
+             WHERE ParentID = ?1 AND rb_local_deleted = 0 ORDER BY Seq, ID",
+        )?;
+        let children = statement
+            .query_map(params![parent], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(children)
     }
 
     /// The live children of `parent`, in tree order.

@@ -15,7 +15,7 @@ import { KEY_PRESETS, type KeyPreset } from "./keyPresets";
 import type { KeyChord } from "./shortcuts";
 import { toCamelot, type TrafficLightReach } from "./camelot";
 import type {
-  KeyDisplay, MenuSlot, OverviewWaveform, WaveformColor, WaveformPosition,
+  FolderOrder, KeyDisplay, MenuSlot, OverviewWaveform, WaveformColor, WaveformPosition,
 } from "@/ipc/types";
 
 /** BEAT SYNC matches the tempo and the bar; BPM SYNC the tempo alone. */
@@ -260,7 +260,29 @@ export interface DjSystemPreferences {
    * purpose.
    */
   keepNewestList: boolean;
+  /**
+   * How many partners the lists of Double Possibilities and Transition Possibilities hold (the track menu's Calculate N Best ...
+   * and the lists on a CDJ): `PARTNER_LIST.min` to `PARTNER_LIST.max`. Told to the backend, which asks the searcher for this many.
+   */
+  partnerListLength: number;
+  /**
+   * Those lists come only from the playlists and folders the searcher's review is narrowed to (its "Szűkítés"), when it has one.
+   * Off: the whole library is in play.
+   */
+  partnersNarrowed: boolean;
+  /**
+   * The folders of playlists kept in an order (Order by in the tree's menu), by folder id; `root` is the Playlists heading. A
+   * list made in one is put where the order puts it, whoever makes it and after a restart. The ids are only good for the library
+   * they were chosen in.
+   */
+  folderOrders: Record<string, FolderOrder>;
 }
+
+/** The length of the lists of Double and Transition Possibilities: its range, and what it is until it is changed. */
+export const PARTNER_LIST = { min: 1, max: 50, default: 10 } as const;
+
+/** The orders a folder of playlists can be kept in. */
+export const FOLDER_ORDERS: readonly FolderOrder[] = ["name", "-name", "created", "-created"];
 
 export const UPDATE_FREQUENCIES = ["start", "daily", "weekly"] as const;
 export type UpdateFrequency = (typeof UPDATE_FREQUENCIES)[number];
@@ -445,6 +467,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
     playerTagPlaylist: null,
     newestFirstPlaylists: [],
     keepNewestList: true,
+    partnerListLength: PARTNER_LIST.default,
+    partnersNarrowed: true,
+    folderOrders: {},
   },
   usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
   advanced: {
@@ -517,6 +542,14 @@ function step(value: unknown, fallback: number): number {
 function strings(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string" && item !== "");
+}
+
+/** The folders kept in an order: a folder id and one of the four orders; anything else stored is dropped. */
+function folderOrdersOf(value: unknown): Record<string, FolderOrder> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).filter((entry): entry is [string, FolderOrder] => entry[0] !== "" && FOLDER_ORDERS.includes(entry[1] as FolderOrder)),
+  );
 }
 
 /** The stored rows, only if every one is a row; anything else is the reference. */
@@ -633,6 +666,12 @@ export function sanitisePreferences(value: unknown): Preferences {
       playerTagPlaylist: typeof dj.playerTagPlaylist === "string" && dj.playerTagPlaylist !== "" ? dj.playerTagPlaylist : null,
       newestFirstPlaylists: [...new Set(strings(dj.newestFirstPlaylists))],
       keepNewestList: bool(dj.keepNewestList, d.djSystem.keepNewestList),
+      partnerListLength: typeof dj.partnerListLength === "number" && Number.isInteger(dj.partnerListLength) &&
+        dj.partnerListLength >= PARTNER_LIST.min && dj.partnerListLength <= PARTNER_LIST.max
+        ? dj.partnerListLength
+        : d.djSystem.partnerListLength,
+      partnersNarrowed: bool(dj.partnersNarrowed, d.djSystem.partnersNarrowed),
+      folderOrders: folderOrdersOf(dj.folderOrders),
     },
     advanced: {
       relocateFolders: strings(advanced.relocateFolders),

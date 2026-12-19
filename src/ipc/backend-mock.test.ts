@@ -83,6 +83,133 @@ describe("mock edits", () => {
     await expect(backend.edits.sortItems(tree.find((n) => n.name === "alpha")!.id)).rejects.toThrow();
   });
 
+  /** The mock's folder `Crate` with these lists made in it, in this order, and a way to read its children. */
+  async function crate(names: readonly string[]) {
+    const backend = createMockBackend({ trackCount: 20 });
+    await backend.edits.createFolder("Crate", TREE_ROOT);
+    const folder = (await backend.playlistTree()).find((n) => n.name === "Crate")!;
+    for (const name of names) await backend.edits.createPlaylist(name, folder.id);
+    const children = async () => {
+      const tree = await backend.playlistTree();
+      const at = tree.findIndex((n) => n.id === folder.id);
+      const out: string[] = [];
+      for (let i = at + 1; i < tree.length && (tree[i]?.depth ?? 0) > folder.depth; i += 1) {
+        if (tree[i]?.depth === folder.depth + 1) out.push(tree[i]!.name);
+      }
+      return out;
+    };
+    return { backend, folder, children };
+  }
+
+  it("orders a folder by the day its lists were made, either way round, as one Undo step, as order_playlist_items does", async () => {
+    const { backend, folder, children } = await crate(["first", "second", "third"]);
+    expect((await backend.edits.orderItems(folder.id, "-created", "en")).undoLabel).toBe("Order Items");
+    expect(await children()).toEqual(["third", "second", "first"]);
+    await backend.edits.orderItems(folder.id, "created", "en");
+    expect(await children()).toEqual(["first", "second", "third"]);
+    // In order already: nothing more is recorded, so Undo goes back to the earlier order.
+    await backend.edits.orderItems(folder.id, "created", "en");
+    await backend.edits.undoEdit();
+    expect(await children()).toEqual(["third", "second", "first"]);
+    await backend.edits.redoEdit();
+    expect(await children()).toEqual(["first", "second", "third"]);
+  });
+
+  it("orders by name either way round, folders and lists together, and refuses what is not a folder", async () => {
+    const { backend, folder, children } = await crate(["delta", "Alpha", "charlie", "Bravo"]);
+    await backend.edits.orderItems(folder.id, "name", "en");
+    expect(await children()).toEqual(["Alpha", "Bravo", "charlie", "delta"]);
+    await backend.edits.orderItems(folder.id, "-name", "en");
+    expect(await children()).toEqual(["delta", "charlie", "Bravo", "Alpha"]);
+    const alpha = (await backend.playlistTree()).find((n) => n.name === "Alpha")!;
+    await expect(backend.edits.orderItems(alpha.id, "name")).rejects.toThrow();
+    await expect(backend.edits.orderItems("999999", "name")).rejects.toThrow();
+  });
+
+  it("orders the Playlists heading too", async () => {
+    const backend = createMockBackend({ trackCount: 20 });
+    await backend.edits.createPlaylist("zzz last", TREE_ROOT);
+    await backend.edits.createPlaylist("AAA first", TREE_ROOT);
+    await backend.edits.orderItems(TREE_ROOT, "name", "en");
+    // The Playlists heading's own children, and not what hangs under the other headings.
+    const tree = await backend.playlistTree();
+    const heading = tree.findIndex((n) => n.kind === "collection");
+    const top: string[] = [];
+    for (let i = heading + 1; i < tree.length && (tree[i]?.depth ?? 0) > (tree[heading]?.depth ?? 0); i += 1) {
+      if (tree[i]?.depth === (tree[heading]?.depth ?? 0) + 1) top.push(tree[i]!.name);
+    }
+    expect(top.length).toBeGreaterThan(2);
+    expect(top).toEqual([...top].sort((a, b) => new Intl.Collator("en").compare(a, b)));
+    expect(top[0]).toBe("AAA first");
+  });
+
+  it("keeps the folders it was told to keep in an order as lists are made, renamed and moved in them", async () => {
+    // "older" was made before "old", so the newest first has "old" on top.
+    const { backend, folder, children } = await crate(["older", "old"]);
+    await backend.setFolderOrders({ [folder.id]: "-created" }, "en");
+    // Made last, so the newest: on top.
+    await backend.edits.createPlaylist("fresh", folder.id);
+    expect(await children()).toEqual(["fresh", "old", "older"]);
+    await backend.edits.createFolder("sub", folder.id);
+    expect(await children()).toEqual(["sub", "fresh", "old", "older"]);
+    // A list from outside, moved in at the end, is the newest by when it was made.
+    await backend.edits.createPlaylist("loose", TREE_ROOT);
+    const loose = (await backend.playlistTree()).find((n) => n.name === "loose")!;
+    await backend.edits.movePlaylist(loose.id, folder.id, 3);
+    expect(await children()).toEqual(["loose", "sub", "fresh", "old", "older"]);
+
+    // By name, a rename moves the list, and Undo of the rename puts the name back and the list where that name belongs.
+    await backend.setFolderOrders({ [folder.id]: "name" }, "en");
+    await backend.edits.createPlaylist("Mid", folder.id);
+    expect(await children()).toEqual(["fresh", "loose", "Mid", "old", "older", "sub"]);
+    const fresh = (await backend.playlistTree()).find((n) => n.name === "fresh")!;
+    await backend.edits.renamePlaylist(fresh.id, "zzz");
+    expect(await children()).toEqual(["loose", "Mid", "old", "older", "sub", "zzz"]);
+    await backend.edits.undoEdit();
+    expect(await children()).toEqual(["fresh", "loose", "Mid", "old", "older", "sub"]);
+  });
+
+  it("leaves a folder alone that was not told to be kept in an order, and one that no longer is", async () => {
+    const { backend, folder, children } = await crate(["b", "a"]);
+    await backend.edits.createPlaylist("c", folder.id);
+    expect(await children()).toEqual(["b", "a", "c"]);
+    await backend.setFolderOrders({ [folder.id]: "name" }, "en");
+    await backend.edits.createPlaylist("A late one", folder.id);
+    // The collation puts "a" before "A late one": the shorter name first.
+    expect(await children()).toEqual(["a", "A late one", "b", "c"]);
+    await backend.setFolderOrders({}, "en");
+    await backend.edits.createPlaylist("0 after", folder.id);
+    expect(await children()).toEqual(["a", "A late one", "b", "c", "0 after"]);
+  });
+
+  it("does not put a folder back in order for a write that only rearranges it, or one that is elsewhere", async () => {
+    const { backend, folder, children } = await crate(["a", "b", "c"]);
+    await backend.setFolderOrders({ [folder.id]: "-created" }, "en");
+    await backend.edits.createPlaylist("d", folder.id);
+    expect(await children()).toEqual(["d", "c", "b", "a"]);
+    const a = (await backend.playlistTree()).find((n) => n.name === "a")!;
+    await backend.edits.movePlaylist(a.id, folder.id, 0);
+    expect(await children()).toEqual(["a", "d", "c", "b"]);
+    // A list made somewhere else is no news to this folder.
+    await backend.edits.createPlaylist("elsewhere", TREE_ROOT);
+    expect(await children()).toEqual(["a", "d", "c", "b"]);
+  });
+
+  it("answers the Double Possibilities lists with as many as the settings say, and the narrowing when it is on", async () => {
+    const backend = createMockBackend({ trackCount: 80 });
+    const seed = "100000";
+    await backend.setDoubleSettings(25, true);
+    const some = await backend.doublePartners(seed);
+    expect(some.partners).toHaveLength(25);
+    expect(some.narrowing).toEqual({ playlists: 6, tracks: 3455 });
+    // A request that names how many wins over the settings.
+    expect((await backend.doublePartners(seed, 4)).partners).toHaveLength(4);
+    await backend.setDoubleSettings(7, false);
+    const other = await backend.transitionPartners(seed);
+    expect(other.partners).toHaveLength(7);
+    expect(other.narrowing).toBeNull();
+  });
+
   it("bumps the generation on every edit, as a real write does", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     const first = await backend.edits.createPlaylist("A", TREE_ROOT);

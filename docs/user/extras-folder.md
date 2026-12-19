@@ -43,6 +43,9 @@ the lists of a set). Keeping them there leaves your own tree tidy.
   folder is left alone and a new one is made.
 - A list that was made earlier stays where it was made. Drag it into `extras`
   yourself, or ask the searcher to move the lists it made.
+- To keep what the searcher makes there in an order (every new pair list on
+  top, say), right-click the folder it lands in and choose **Order by**; see
+  [Order by](order-by.md).
 - On a player the folder is the first one in PLAYLIST, and its first row,
   `extras - Playlist`, lists every track in it once (see
   [a folder as one list](link-folder-as-list.md)).

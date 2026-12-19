@@ -242,7 +242,15 @@ export interface DoublePartners {
   proPending: boolean;
   /** How many tracks the searcher named that this library does not hold. */
   missing: number;
+  /**
+   * The searcher kept the choice to the playlists and folders its review is narrowed to (Preferences › Advanced › Double
+   * Possibilities); how many of them, and of their tracks. `null` when the whole library was in play.
+   */
+  narrowing: { playlists: number; tracks: number } | null;
 }
+
+/** The order a folder of playlists is kept in (Order by on a folder): by name, or by the day each list was made. */
+export type FolderOrder = "name" | "-name" | "created" | "-created";
 
 export interface TreeNode {
   id: string;
@@ -710,6 +718,19 @@ export interface Backend {
    * LINK.
    */
   setNewestFirstPlaylists(playlists: readonly string[]): Promise<void>;
+
+  /**
+   * How long the lists of Double and Transition Possibilities are, and whether they keep to the searcher's narrowing.
+   * The window sends its preferences at start and whenever they change: the rows over LINK are made in the backend.
+   */
+  setDoubleSettings(length: number, narrowed: boolean): Promise<void>;
+
+  /**
+   * The folders of playlists kept in an order, by folder id (`root` for the Playlists heading), and the language their
+   * names are compared in. A list made in, moved into or renamed in a folder kept this way is put where the order puts it,
+   * as part of the same write. The window sends its preferences at start and whenever they change.
+   */
+  setFolderOrders(orders: Readonly<Record<string, FolderOrder>>, language?: string): Promise<void>;
 
   /**
    * rekordbox's reference browse categories and sort options: what a
@@ -2235,6 +2256,11 @@ export interface Edits {
    * and records nothing.
    */
   sortItems(folder: string, language?: string): Promise<EditHistoryState>;
+  /**
+   * Order by on a folder (or the Playlists heading, `root`): its children put in `order` now, one Undo step. Keeping it in
+   * that order is [`setFolderOrders`](#)'s.
+   */
+  orderItems(folder: string, order: FolderOrder, language?: string): Promise<EditHistoryState>;
   deletePlaylist(id: string): Promise<EditHistoryState>;
   undoEdit(): Promise<EditHistoryState>;
   redoEdit(): Promise<EditHistoryState>;

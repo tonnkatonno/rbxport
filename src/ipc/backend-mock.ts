@@ -18,7 +18,7 @@ import type {
   DatabaseDrive, EditHistoryState, FilterValues, GridState, LibraryProblem, LibrarySummary, Limiter, LinkPeerSeen, LinkStatus, RelatedCriterion, RowDto, SortKey,
   SelectionDetails, SmartRule, StickDefaults, SyncPlaylist, SyncProgress, Tick, TrackDetails, TrackField,
   PreferencesRequest, RelocateSearch, UpdateCheck, UpdateProgress, UpdateReady, ExportProgress,
-  DeckId, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
+  DeckId, FolderOrder, TrackFilter, TreeNode, ViewHandle, ViewSpec, WaveformKind, LogLine, LogLevel,
   StemsProgress, StemsReport, StickStems, TagChoice, TaggedTracks,
 } from "./types";
 import { TREE_ROOT } from "./types";
@@ -573,6 +573,18 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     return candidates;
   };
   const tree = makeTree(playlistFixture);
+  // When each node was made, as a count: the nodes the preview starts with in the order they are listed, the ones made since after
+  // them. What Order by › Date created reads; the library keeps a stamp of its own.
+  const createdAt = new Map<string, number>();
+  let createdClock = 0;
+  for (const node of tree) createdAt.set(node.id, createdClock++);
+  // The folders kept in an order (Order by), by id, and the language their names are compared in.
+  let folderOrders: Readonly<Record<string, FolderOrder>> = {};
+  let orderLanguage: string | undefined;
+  // How long the lists of Double and Transition Possibilities are, and whether they keep to a narrowing.
+  let doubleSettings = { length: 10, narrowed: true };
+  // A browser has no searcher, so no narrowing of its own: the preview pretends one, to show the note the lists carry.
+  const mockNarrowing = () => (doubleSettings.narrowed ? { playlists: 6, tracks: 3455 } : null);
   type MockEdit = {
     label: string; undo: () => void; redo: () => void;
     /** An Add Tracks to Playlist still open to its next slice (#499). */
@@ -795,6 +807,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       while (at < tree.length && (tree[at]?.depth ?? 0) > depth) at += 1;
     }
     tree.splice(at < 0 ? tree.length : at, 0, node);
+    if (!createdAt.has(node.id)) createdAt.set(node.id, createdClock++);
   };
 
   /**
@@ -824,6 +837,68 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     let end = at + 1;
     while (end < tree.length && (tree[end]?.depth ?? 0) > depth) end += 1;
     return end - at;
+  };
+
+  /** A folder's children, or the Playlists heading's, as runs of the flat tree: each child with everything under it. */
+  const childRuns = (folder: string) => {
+    const at = folder === TREE_ROOT ? tree.findIndex((n) => n.kind === "collection") : tree.findIndex((n) => n.id === folder);
+    const head = tree[at];
+    if (!head || (folder !== TREE_ROOT && head.kind !== "folder")) throw new Error(`${folder} is not a folder`);
+    const runs: TreeNode[][] = [];
+    const end = at + subtreeLength(at);
+    for (let i = at + 1; i < end; i += subtreeLength(i)) runs.push(tree.slice(i, i + subtreeLength(i)));
+    return { at, end, runs };
+  };
+
+  /**
+   * Puts a folder's children in `order`, one level, folders and playlists together; whether that moved anything. The backend
+   * compares names with ICU4X; the webview's Intl.Collator is ICU too, with the same defaults (tertiary, not numeric). The sort is
+   * stable, so lists that compare equal keep the places they had.
+   */
+  const orderChildren = (folder: string, order: FolderOrder, language?: string): boolean => {
+    const { at, end, runs } = childRuns(folder);
+    const collator = new Intl.Collator(language);
+    const name = (run: TreeNode[]) => run[0]?.name ?? "";
+    const made = (run: TreeNode[]) => createdAt.get(run[0]?.id ?? "") ?? 0;
+    const compare = {
+      name: (a: TreeNode[], b: TreeNode[]) => collator.compare(name(a), name(b)),
+      "-name": (a: TreeNode[], b: TreeNode[]) => collator.compare(name(b), name(a)),
+      created: (a: TreeNode[], b: TreeNode[]) => made(a) - made(b),
+      "-created": (a: TreeNode[], b: TreeNode[]) => made(b) - made(a),
+    }[order];
+    const sorted = [...runs].sort(compare);
+    if (sorted.every((run, i) => run === runs[i])) return false;
+    tree.splice(at + 1, end - at - 1, ...sorted.flat());
+    return true;
+  };
+
+  /** Which lists a folder holds and what they are called, not where: what an edit has to change for the folder to be put in order again. */
+  const holdings = (folder: string): string => {
+    try {
+      return childRuns(folder).runs.map((run) => `${run[0]?.id}:${run[0]?.name}`).sort().join("\n");
+    } catch {
+      return "";
+    }
+  };
+
+  /**
+   * An edit to the tree, and then the folders kept in an order put back in it, those whose lists came, went or were renamed, as
+   * the backend does inside the same write. Nothing happens while no folder is kept in an order.
+   */
+  const keepingOrders = <T,>(edit: () => T): T => {
+    const marked = Object.entries(folderOrders);
+    if (marked.length === 0) return edit();
+    const before = new Map(marked.map(([folder]) => [folder, holdings(folder)]));
+    const result = edit();
+    for (const [folder, order] of marked) {
+      if (holdings(folder) === before.get(folder)) continue;
+      try {
+        orderChildren(folder, order, orderLanguage);
+      } catch {
+        // the folder is gone
+      }
+    }
+    return result;
   };
 
   /**
@@ -1084,13 +1159,13 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
       const id = `made-${nextId++}`;
       membership.set(id, []);
-      insertUnder(parent, { id, name, kind: "playlist", depth, childCount: 0 }, index);
+      keepingOrders(() => insertUnder(parent, { id, name, kind: "playlist", depth, childCount: 0 }, index));
       return recordCreation(id, parent, "Create Playlist");
     },
     createFolder: (name, parent) => {
       const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
       const id = `made-${nextId++}`;
-      insertUnder(parent, { id, name, kind: "folder", depth, expanded: true });
+      keepingOrders(() => insertUnder(parent, { id, name, kind: "folder", depth, expanded: true }));
       return recordCreation(id, parent, "Create Folder");
     },
     // The mock keeps the rule and answers it back; it does not evaluate
@@ -1100,7 +1175,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const id = `made-${nextId++}`;
       smartRules.set(id, rule);
       membership.set(id, []);
-      insertUnder(parent, { id, name, kind: "smartPlaylist", depth, childCount: 0 });
+      keepingOrders(() => insertUnder(parent, { id, name, kind: "smartPlaylist", depth, childCount: 0 }));
       return recordCreation(id, parent, "Create Intelligent Playlist");
     },
     setSmartRule: async (playlist, rule) => {
@@ -1120,11 +1195,11 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     renamePlaylist: (id, name) => {
       const node = findNode(id);
       const before = node?.name ?? "";
-      if (node) node.name = name;
+      keepingOrders(() => { if (node) node.name = name; });
       return recordEdit({
         label: "Rename Playlist",
-        undo: () => { const target = findNode(id); if (target) target.name = before; },
-        redo: () => { const target = findNode(id); if (target) target.name = name; },
+        undo: () => keepingOrders(() => { const target = findNode(id); if (target) target.name = before; }),
+        redo: () => keepingOrders(() => { const target = findNode(id); if (target) target.name = name; }),
       });
     },
     movePlaylist: (id, parent, index) => {
@@ -1144,25 +1219,27 @@ export function createMockBackend(options: MockOptions = {}): Backend {
       const at = Math.min(index ?? siblings.length, siblings.length);
       const after = siblings[at];
 
-      tree.splice(from, span);
-      // Its new level, carried down through everything under it.
-      const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
-      const shift = depth - (moving[0]?.depth ?? depth);
-      for (const node of moving) node.depth += shift;
+      keepingOrders(() => {
+        tree.splice(from, span);
+        // Its new level, carried down through everything under it.
+        const depth = parent === TREE_ROOT ? 1 : (findNode(parent)?.depth ?? 0) + 1;
+        const shift = depth - (moving[0]?.depth ?? depth);
+        for (const node of moving) node.depth += shift;
 
-      let to: number;
-      if (after) {
-        to = tree.findIndex((n) => n.id === after.id);
-      } else if (parent === TREE_ROOT) {
-        const histories = tree.findIndex(
-          (n) => n.depth === 0 && n.id !== "all" && n.id !== "playlists",
-        );
-        to = histories < 0 ? tree.length : histories;
-      } else {
-        const start = tree.findIndex((n) => n.id === parent);
-        to = start < 0 ? tree.length : start + subtreeLength(start);
-      }
-      tree.splice(to < 0 ? tree.length : to, 0, ...moving);
+        let to: number;
+        if (after) {
+          to = tree.findIndex((n) => n.id === after.id);
+        } else if (parent === TREE_ROOT) {
+          const histories = tree.findIndex(
+            (n) => n.depth === 0 && n.id !== "all" && n.id !== "playlists",
+          );
+          to = histories < 0 ? tree.length : histories;
+        } else {
+          const start = tree.findIndex((n) => n.id === parent);
+          to = start < 0 ? tree.length : start + subtreeLength(start);
+        }
+        tree.splice(to < 0 ? tree.length : to, 0, ...moving);
+      });
       const afterTree = treeSnapshot();
       return recordEdit({
         label: "Move Playlist",
@@ -1172,21 +1249,16 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     },
     sortItems: async (folder, language) => {
       // The Playlists heading's run, or a folder's, one level down.
-      const at = folder === TREE_ROOT ? tree.findIndex((n) => n.kind === "collection") : tree.findIndex((n) => n.id === folder);
-      const head = tree[at];
-      if (!head || (folder !== TREE_ROOT && head.kind !== "folder")) throw new Error(`${folder} is not a folder`);
-      const blocks: TreeNode[][] = [];
-      const end = at + subtreeLength(at);
-      for (let i = at + 1; i < end; i += subtreeLength(i)) blocks.push(tree.slice(i, i + subtreeLength(i)));
-      // The backend uses ICU4X; the webview's Intl.Collator is ICU too, with
-      // the same defaults (tertiary, not numeric). The sort is stable.
-      const collator = new Intl.Collator(language);
-      const sorted = [...blocks].sort((a, b) => collator.compare(a[0]?.name ?? "", b[0]?.name ?? ""));
-      if (sorted.every((block, i) => block === blocks[i])) return historyState();
       const before = treeSnapshot();
-      tree.splice(at + 1, end - at - 1, ...sorted.flat());
+      if (!orderChildren(folder, "name", language)) return historyState();
       const afterTree = treeSnapshot();
       return recordEdit({ label: "Sort Items", undo: () => restoreTree(before), redo: () => restoreTree(afterTree) });
+    },
+    orderItems: async (folder, order, language) => {
+      const before = treeSnapshot();
+      if (!orderChildren(folder, order, language)) return historyState();
+      const afterTree = treeSnapshot();
+      return recordEdit({ label: "Order Items", undo: () => restoreTree(before), redo: () => restoreTree(afterTree) });
     },
     deletePlaylist: async (id) => {
       const beforeTree = treeSnapshot();
@@ -2465,6 +2537,17 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     // Nothing in a browser opens the lists over LINK, and the lists here
     // open in the order they were seeded in.
     setNewestFirstPlaylists: () => Promise.resolve(),
+    // The lists of a browser are made here, not over LINK, so the settings only shape what the preview offers.
+    setDoubleSettings: (length, narrowed) => {
+      doubleSettings = { length, narrowed };
+      return Promise.resolve();
+    },
+    // What is kept in an order is put back in it as the tree is edited here (`keepingOrders`).
+    setFolderOrders: (orders, language) => {
+      folderOrders = { ...orders };
+      orderLanguage = language;
+      return Promise.resolve();
+    },
 
     // No windows in a browser: the shell draws the manager over itself.
     openReportWindow: () => wait(false),
@@ -2479,7 +2562,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
         setTimeout(() => {
           const partners = all
             .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
-            .slice(0, limit ?? 10)
+            .slice(0, limit ?? doubleSettings.length)
             .map((row, index) => ({
               row,
               fit: Math.max(40, 92 - index * 4),
@@ -2487,7 +2570,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
               keyDistance: index % 3 === 0 ? 0 : 1,
               bpmDiffPct: Math.round((index * 0.37 + 0.2) * 100) / 100,
             }));
-          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0 });
+          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0, narrowing: mockNarrowing() });
         }, 900),
       ),
     // The same, for the tracks that follow: from the other end of the preview's list, and with no ear's percentage, as the real answer has none.
@@ -2497,7 +2580,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
           const partners = all
             .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
             .reverse()
-            .slice(0, limit ?? 10)
+            .slice(0, limit ?? doubleSettings.length)
             .map((row, index) => ({
               row,
               fit: null,
@@ -2505,7 +2588,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
               keyDistance: index % 4 === 0 ? 0 : 1,
               bpmDiffPct: Math.round((index * 0.21 + 0.1) * 100) / 100,
             }));
-          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0 });
+          resolve({ seed: trackId, partners, issue: null, proPending: false, missing: 0, narrowing: mockNarrowing() });
         }, 900),
       ),
     buildNext: () => Promise.reject(new Error("Building a playlist requires the desktop app.")),

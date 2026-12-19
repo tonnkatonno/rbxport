@@ -195,3 +195,143 @@ fn a_failure_part_way_leaves_the_old_order() {
     assert_eq!(f.children(&home), before);
     assert_eq!(f.seqs(&home), seqs);
 }
+
+// ---------------------------------------------------------------- order by more than the name
+
+/// The moment a list was made, as the order of a folder reads it: a stamp with an offset is a moment, anything else is the
+/// oldest there is.
+fn made(created: &str) -> u64 {
+    rbl_core::time::parse_millis(created).unwrap_or(0)
+}
+
+impl Fixture {
+    /// A folder with a list made at each of these moments, in this order of making (Seq follows it).
+    fn folder_made_at(&mut self, lists: &[(&str, &str)]) -> (String, Vec<String>) {
+        let home = self.writer.create_folder("Home", ROOT).unwrap();
+        let mut ids = Vec::new();
+        for (name, stamp) in lists {
+            let id = self.writer.create_playlist(name, &home).unwrap();
+            self.conn().execute("UPDATE djmdPlaylist SET created_at = ?1 WHERE ID = ?2", params![stamp, id]).unwrap();
+            ids.push(id);
+        }
+        (home, ids)
+    }
+}
+
+#[test]
+fn a_folder_can_be_put_in_the_order_the_lists_were_made_newest_first() {
+    let mut f = fixture();
+    let (home, _) = f.folder_made_at(&[
+        ("middle", "2026-03-01 10:00:00.000 +00:00"),
+        ("oldest", "2025-12-31 23:59:59.999 +00:00"),
+        ("newest", "2026-12-19 09:40:12.123 +00:00"),
+    ]);
+    let (changed, edit) = f.writer.order_children_with_undo(&home, |a, b| made(&b.created).cmp(&made(&a.created))).unwrap();
+    assert!(!edit.is_empty());
+    assert_eq!(changed.rows, 3);
+    assert_eq!(f.names(&home), ["newest", "middle", "oldest"]);
+    assert_eq!(f.seqs(&home), [0, 1, 2]);
+    // And the other way round.
+    f.writer.order_children_with_undo(&home, |a, b| made(&a.created).cmp(&made(&b.created))).unwrap();
+    assert_eq!(f.names(&home), ["oldest", "middle", "newest"]);
+}
+
+#[test]
+fn the_moment_is_read_with_its_offset_so_an_older_rows_local_time_is_not_mistaken_for_utc() {
+    let mut f = fixture();
+    // 09:00 at +02:00 is 07:00 UTC: earlier than 08:00 UTC, though "09:00" sorts after "08:00" as text.
+    let (home, _) = f.folder_made_at(&[
+        ("utc eight", "2026-05-05 08:00:00.000 +00:00"),
+        ("local nine", "2026-05-05 09:00:00.000 +02:00"),
+    ]);
+    f.writer.order_children_with_undo(&home, |a, b| made(&b.created).cmp(&made(&a.created))).unwrap();
+    assert_eq!(f.names(&home), ["utc eight", "local nine"]);
+}
+
+#[test]
+fn lists_with_no_moment_or_the_same_moment_keep_the_places_they_had() {
+    let mut f = fixture();
+    let (home, ids) = f.folder_made_at(&[
+        ("blank one", ""),
+        ("new", "2026-12-19 09:40:12.123 +00:00"),
+        ("blank two", ""),
+        ("same", "2026-12-19 09:40:12.123 +00:00"),
+    ]);
+    f.writer.order_children_with_undo(&home, |a, b| made(&b.created).cmp(&made(&a.created))).unwrap();
+    // The two made at the same moment first, in the order they were in; the two without one, the oldest there is, last.
+    assert_eq!(f.children(&home), [ids[1].clone(), ids[3].clone(), ids[0].clone(), ids[2].clone()]);
+}
+
+#[test]
+fn ordering_a_folder_that_is_in_order_writes_nothing_and_what_it_did_can_be_undone() {
+    let mut f = fixture();
+    let (home, _) = f.folder_made_at(&[
+        ("a", "2026-01-01 00:00:00.000 +00:00"),
+        ("b", "2026-02-01 00:00:00.000 +00:00"),
+        ("c", "2026-03-01 00:00:00.000 +00:00"),
+    ]);
+    let (changed, edit) = f.writer.order_children_with_undo(&home, |a, b| made(&a.created).cmp(&made(&b.created))).unwrap();
+    assert!(edit.is_empty() && changed.rows == 0, "already oldest first");
+
+    let before = f.children(&home);
+    let (_, edit) = f.writer.order_children_with_undo(&home, |a, b| made(&b.created).cmp(&made(&a.created))).unwrap();
+    assert_ne!(f.children(&home), before);
+    f.writer.undo_sort(&edit).unwrap();
+    assert_eq!(f.children(&home), before);
+    f.writer.redo_sort(&edit).unwrap();
+    assert_eq!(f.names(&home), ["c", "b", "a"]);
+}
+
+#[test]
+fn the_names_of_a_folders_children_are_read_in_tree_order_and_a_missing_folder_has_none() {
+    let mut f = fixture();
+    let (home, ids) = f.folder_made_at(&[("one", "2026-01-01 00:00:00.000 +00:00"), ("two", "2026-01-02 00:00:00.000 +00:00")]);
+    assert_eq!(f.writer.child_names(&home).unwrap(), [(ids[0].clone(), "one".to_owned()), (ids[1].clone(), "two".to_owned())]);
+    assert!(f.writer.child_names("999999999").unwrap().is_empty());
+    assert!(f.writer.child_names(&ids[0]).unwrap().is_empty(), "a list has no children");
+}
+
+#[test]
+fn sorting_by_name_is_the_same_order_as_before_the_order_by_was_added() {
+    let mut f = fixture();
+    let (home, _) = f.unsorted_folder();
+    let (_, by_info) = f.writer.order_children_with_undo(&home, |a, b| by_name(&a.name, &b.name)).unwrap();
+    f.writer.undo_sort(&by_info).unwrap();
+    let (_, by_names) = f.writer.sort_children_with_undo(&home, by_name).unwrap();
+    assert_eq!(by_names, by_info);
+}
+
+#[test]
+fn a_long_folder_keeps_the_places_of_lists_that_compare_equal() {
+    let mut f = fixture();
+    // Forty lists made at two moments, one after the other: whatever way the sort goes about it, the lists of one moment stay in the
+    // order they had among themselves, which is what lets a folder kept in an order keep the hand-made order of its ties.
+    let lists: Vec<(String, &str)> = (0..40)
+        .map(|i| (format!("list {i:02}"), if i % 2 == 0 { "2026-01-01 00:00:00.000 +00:00" } else { "2026-02-01 00:00:00.000 +00:00" }))
+        .collect();
+    let refs: Vec<(&str, &str)> = lists.iter().map(|(name, stamp)| (name.as_str(), *stamp)).collect();
+    let (home, ids) = f.folder_made_at(&refs);
+    f.writer.order_children_with_undo(&home, |a, b| made(&b.created).cmp(&made(&a.created))).unwrap();
+    let newer: Vec<String> = ids.iter().enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, id)| id.clone()).collect();
+    let older: Vec<String> = ids.iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, id)| id.clone()).collect();
+    assert_eq!(f.children(&home), [newer, older].concat());
+}
+
+#[test]
+fn a_move_can_be_told_where_the_list_is_now() {
+    let mut f = fixture();
+    let (home, ids) = f.folder_made_at(&[
+        ("a", "2026-01-01 00:00:00.000 +00:00"),
+        ("b", "2026-02-01 00:00:00.000 +00:00"),
+    ]);
+    let loose = f.writer.create_playlist("loose", ROOT).unwrap();
+    let (_, edit) = f.writer.move_with_undo(&loose, &home, Some(2)).unwrap();
+    // Something puts the folder in another order, the newest first, and the list is no longer where it was put.
+    f.writer.order_children_with_undo(&home, |a, b| made(&b.created).cmp(&made(&a.created))).unwrap();
+    assert_eq!(f.children(&home).first(), Some(&loose));
+    assert!(matches!(f.writer.undo_move(&edit), Err(DbError::Conflict(_))));
+    let settled = f.writer.settled_move(edit).unwrap();
+    f.writer.undo_move(&settled).unwrap();
+    assert_eq!(f.children(&home), [ids[1].clone(), ids[0].clone()]);
+    assert_eq!(f.children(ROOT).iter().filter(|id| **id == loose).count(), 1);
+}

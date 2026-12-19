@@ -65,6 +65,11 @@ pub struct AppState {
     /// The intelligent playlists listed newest first
     /// ([`crate::newest_first`]).
     pub(crate) newest_first: parking_lot::Mutex<crate::newest_first::NewestFirst>,
+    /// How long the Double and Transition Possibilities lists are, and whether the searcher's
+    /// narrowing holds for them ([`crate::double_partners`]).
+    pub(crate) double_settings: parking_lot::Mutex<crate::double_partners::Settings>,
+    /// The folders kept in an order, as lists come and go in them ([`crate::folder_order`]).
+    pub(crate) folder_orders: parking_lot::Mutex<crate::folder_order::FolderOrders>,
 }
 
 /// What rekordbox 7.2.19 colours green in its track list, held for the life
@@ -318,6 +323,8 @@ impl AppState {
             played: PlayedMarks::default(),
             player_tag: parking_lot::Mutex::default(),
             newest_first: parking_lot::Mutex::default(),
+            double_settings: parking_lot::Mutex::default(),
+            folder_orders: parking_lot::Mutex::default(),
         }
     }
 
@@ -500,7 +507,10 @@ impl AppState {
         let mut writer = rbl_db::write::Writer::open(location.clone(), self.backup_dir.clone())?;
         writer.disable_automatic_backups();
         let open_ms = started.elapsed().as_millis();
-        let result = edit(&mut writer);
+        // The folders kept in an order, as they are before the edit: a list the edit adds to one, takes from it or renames in it
+        // is followed by the folder put in order, in this same write, so the refresh below reads the folder as it ends up.
+        let watch = self.folder_orders.lock().watch(&writer);
+        let result = edit(&mut writer).inspect(|_| watch.keep(&mut writer));
         let edit_ms = started.elapsed().as_millis();
         // Counted before the refresh, which only reads. A failed edit that
         // changed rows before it stopped counts too: its rows may not all

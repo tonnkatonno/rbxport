@@ -23,7 +23,7 @@ import { getBackend } from "@/ipc/client";
 import type { DatabaseDrive, LibrarySummary } from "@/ipc/types";
 import { useTranslation } from "@/i18n";
 import { errorMessage } from "@/lib/errorMessage";
-import { PLAYBACK_TIME, QUANTIZE_BEATS } from "@/lib/preferences";
+import { PARTNER_LIST, PLAYBACK_TIME, QUANTIZE_BEATS } from "@/lib/preferences";
 import { usePreferencesContext } from "@/store/usePreferences";
 import styles from "./Preferences.module.css";
 import { Button, Checkbox, Note, Radios, Section, Select, Slider, Sub, Toggle } from "./controls";
@@ -44,6 +44,7 @@ export function AdvancedPane({ tab, summary }: {
   const { preferences, update } = usePreferencesContext();
   const advanced = preferences.advanced;
   const set = (patch: Partial<typeof advanced>) => update("advanced", patch);
+  const dj = preferences.djSystem;
   const [checkingBackup, setCheckingBackup] = useState(false);
   const [writingMyTags, setWritingMyTags] = useState(false);
   const [myTagFailure, setMyTagFailure] = useState<string | null>(null);
@@ -179,6 +180,25 @@ export function AdvancedPane({ tab, summary }: {
             onChange={(playbackTime) => set({ playbackTime })}
           />
           <Sub>{`${advanced.playbackTime} ${t("seconds")}`}</Sub>
+        </Section>
+        {/* This fork's own: the lists the double-drop searcher fills (Calculate Best Double and Transition Possibilities in the track
+            menu, and the lists on a CDJ). */}
+        <Section title="Double Possibilities">
+          <Note>How many tracks the track menu's Calculate Best Double and Transition Possibilities lists hold, and the lists on a CDJ</Note>
+          <Slider
+            label="Double Possibilities list length"
+            value={dj.partnerListLength}
+            range={{ min: PARTNER_LIST.min, max: PARTNER_LIST.max, step: 1 }}
+            ends={[String(PARTNER_LIST.min), String(PARTNER_LIST.max)]}
+            onChange={(partnerListLength) => update("djSystem", { partnerListLength })}
+          />
+          <Sub>{`${dj.partnerListLength} ${dj.partnerListLength === 1 ? "track" : "tracks"}`}</Sub>
+          <Toggle
+            label="Only from the searcher's narrowing"
+            checked={dj.partnersNarrowed}
+            onChange={(partnersNarrowed) => update("djSystem", { partnersNarrowed })}
+          />
+          <Note>On, the lists come only from the playlists and folders the searcher's review is narrowed to (Szűkítés), when it has a narrowing. Off, from the whole library.</Note>
         </Section>
         <Section title="Playlists">
           <Sub>When a track is already in the playlist</Sub>

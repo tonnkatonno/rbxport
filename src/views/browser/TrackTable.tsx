@@ -1831,6 +1831,7 @@ export const TrackTable = memo(function TrackTable({
    * long as the menu does.
    */
   const double = useDoublePartners({
+    count: preferences.djSystem.partnerListLength,
     decks: players,
     links: linkPlayers ?? NO_LINK_PLAYERS,
     onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),
@@ -1843,6 +1844,7 @@ export const TrackTable = memo(function TrackTable({
    */
   const transition = useDoublePartners({
     kind: "transition",
+    count: preferences.djSystem.partnerListLength,
     decks: players,
     links: linkPlayers ?? NO_LINK_PLAYERS,
     onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),
@@ -2457,6 +2459,7 @@ export const TrackTable = memo(function TrackTable({
             explorer: spec.source.kind === "folder",
             double: double.menu,
             transition: transition.menu,
+            partnerCount: preferences.djSystem.partnerListLength,
           })}
           title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
           label="Track"
