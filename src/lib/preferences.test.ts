@@ -99,6 +99,11 @@ describe("sanitisePreferences", () => {
     }
     expect(sanitisePreferences({ djSystem: { partnerScoreColumn: false } }).djSystem.partnerScoreColumn).toBe(false);
     expect(sanitisePreferences({ djSystem: { partnerScoreColumn: "no" } }).djSystem.partnerScoreColumn).toBe(true);
+    // One list of doubles until the user asks for two.
+    expect(DEFAULT_PREFERENCES.djSystem.partnerTwoLists).toBe(false);
+    expect(sanitisePreferences({ djSystem: {} }).djSystem.partnerTwoLists).toBe(false);
+    expect(sanitisePreferences({ djSystem: { partnerTwoLists: true } }).djSystem.partnerTwoLists).toBe(true);
+    expect(sanitisePreferences({ djSystem: { partnerTwoLists: "yes" } }).djSystem.partnerTwoLists).toBe(false);
   });
   it("keeps no folder in an order unless one was chosen, and keeps only a folder with one of the four orders", () => {
     expect(DEFAULT_PREFERENCES.djSystem.folderOrders).toEqual({});

@@ -234,6 +234,16 @@ export function AdvancedPane({ tab, summary }: {
             onChange={(partnerScoreColumn) => update("djSystem", { partnerScoreColumn })}
           />
           <Note>The menu's list of doubles gets the pair score next to the ear's percentage. A list picked or ordered by the score shows it either way.</Note>
+          <Toggle
+            label="Two lists of doubles"
+            checked={dj.partnerTwoLists}
+            onChange={(partnerTwoLists) => update("djSystem", { partnerTwoLists })}
+          />
+          <Note>
+            The track menu gets a second Double Possibilities entry, and a CDJ's extras folder a second list of doubles, picked by the other of the
+            ear's percentage and the score (after a random pick, by the ear's). The first is picked by what is chosen above. The second works its
+            scores out the first time it is opened for a track, which takes a little longer.
+          </Note>
         </Section>
         <Section title="Playlists">
           <Sub>When a track is already in the playlist</Sub>

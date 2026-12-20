@@ -47,7 +47,7 @@ export interface DoubleLinkPlayer {
 }
 
 export interface DoubleDeps {
-  /** Which question the entry asks: doubles unless this says "transition". */
+  /** Which question the entry asks: doubles unless this says "transition", or "double2" for the second of two lists of doubles. */
   kind?: PartnerKind;
   /** How many partners it asks for: Preferences › Advanced › Double Possibilities. Ten when left out. */
   count?: number;
@@ -112,7 +112,11 @@ export function useDoublePartners({
         try {
           const backend = await getBackend();
           const result =
-            kind === "transition" ? await backend.transitionPartners(seed, count) : await backend.doublePartners(seed, count);
+            kind === "transition"
+              ? await backend.transitionPartners(seed, count)
+              : kind === "double2"
+                ? await backend.doublePartners(seed, count, true)
+                : await backend.doublePartners(seed, count);
           if (ticket.current === mine) put({ at: "list", result });
         } catch (error) {
           if (ticket.current === mine) put({ at: "failed", message: errorMessage(error) });
@@ -182,7 +186,7 @@ function menuOf(
         status: "list",
         partners: phase.result.partners.map(partnerOf),
         // Only a double has figures to head: a transition shows its key and tempo.
-        ...(kind === "double" ? { columns: columnsOf(phase.result, pick, order) } : {}),
+        ...(kind !== "transition" ? { columns: columnsOf(phase.result, pick, order) } : {}),
         ...(narrowing ? { narrowing } : {}),
         ...(note ? { note } : {}),
       };
@@ -230,12 +234,12 @@ function noteOf(result: DoublePartners, kind: PartnerKind): string | undefined {
   const notes: string[] = [];
   // Only a few hundred tracks have been measured, so most lists of doubles come without a percentage. A transition has
   // none by nature, and a note that says it is missing would be a complaint about nothing.
-  if (kind === "double" && result.partners.length > 0 && result.partners.every((partner) => partner.fit === null)) {
+  if (kind !== "transition" && result.partners.length > 0 && result.partners.every((partner) => partner.fit === null)) {
     notes.push("No ear percentage yet: ordered by key, tempo and energy");
   }
   // What the searcher did about the scores, when it was asked for them.
   const { scoring } = result;
-  if (kind === "double" && scoring !== null) {
+  if (kind !== "transition" && scoring !== null) {
     if (!scoring.model) notes.push("No pair-score model trained yet, so there is no score");
     else if (scoring.pending > 0) notes.push(`${scoring.pending} scores still being worked out: open the list again in a minute`);
   }

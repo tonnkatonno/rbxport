@@ -274,6 +274,63 @@ describe("Calculate 10 Best Double Possibilities", () => {
     expect(loading?.items).toEqual(doubleRows({ status: "loading" }));
     expect(entry(trackMenuFor(2))?.items).toEqual(doubleRows({ status: "idle" }));
   });
+
+  describe("with two lists of doubles", () => {
+    const calculate = (rows: readonly MenuRow<string>[]) =>
+      entriesOf(rows).filter((e) => e.label.startsWith("Calculate")).map((e) => [e.action, e.label]);
+
+    it("has a second Calculate entry, and each says what its list is picked by", () => {
+      const two = (partnerPick: "ear" | "score" | "random") =>
+        calculate(trackMenuFor(2, [], [], { double2: { status: "idle" }, partnerPick, partnerCount: 25 }));
+      expect(two("ear")).toEqual([
+        ["doublePartners", "Calculate 25 Best Double Possibilities (by ear %)"],
+        ["doublePartners2", "Calculate 25 Best Double Possibilities (by score)"],
+        ["transitionPartners", "Calculate 25 Best Transition Possibilities"],
+      ]);
+      // The second is picked by the other figure, and by the ear's after a random list.
+      expect(two("score").slice(0, 2)).toEqual([
+        ["doublePartners", "Calculate 25 Best Double Possibilities (by score)"],
+        ["doublePartners2", "Calculate 25 Best Double Possibilities (by ear %)"],
+      ]);
+      expect(two("random").slice(0, 2).map(([, label]) => label)).toEqual([
+        "Calculate 25 Best Double Possibilities (random)",
+        "Calculate 25 Best Double Possibilities (by ear %)",
+      ]);
+    });
+
+    it("keeps the one entry, with its plain name, when there is no second list", () => {
+      expect(calculate(trackMenuFor(2, [], [], { partnerPick: "score", partnerCount: 25 }))).toEqual([
+        ["doublePartners", "Calculate 25 Best Double Possibilities"],
+        ["transitionPartners", "Calculate 25 Best Transition Possibilities"],
+      ]);
+      expect(partnerLabel("double2", 25, "by score")).toBe("Calculate 25 Best Double Possibilities (by score)");
+    });
+
+    it("has the second entry beside the first, live by its own action, with its own state under the arrow", () => {
+      const rows = entriesOf(trackMenuFor(2, [], [], { double2: { status: "loading" } }));
+      const labels = rows.map((e) => e.label);
+      expect(labels.findIndex((l) => l.includes("Double Possibilities (by score)"))).toBe(
+        labels.findIndex((l) => l.includes("Double Possibilities (by ear %)")) + 1,
+      );
+      const second = rows.find((e) => e.action === "doublePartners2");
+      expect(second?.submenu).toBe(true);
+      expect(second?.needs).toBe("track");
+      expect(second?.items).toEqual(doubleRows({ status: "loading" }, "double2"));
+      // The first is still the idle hint: the two entries do not share what is under them.
+      expect(rows.find((e) => e.action === "doublePartners")?.items).toEqual(doubleRows({ status: "idle" }));
+    });
+
+    it("has steps of its own, so a pick in one list is not a pick in the other", () => {
+      const list = doubleRows({ status: "list", partners: [partner("7", 87)] }, "double2");
+      expect(entriesOf(list).find((e) => e.action === "doublePick2:7")).toBeDefined();
+      expect(entriesOf(list).some((e) => e.action === "doublePick:7")).toBe(false);
+      const where = entriesOf(doubleRows({ status: "where", partner: partner("7", 87), targets: [{ token: "deck1", label: "Player 1 (this window)" }] }, "double2"));
+      expect(where.map((e) => e.action)).toEqual([null, "doubleLoad2:deck1", "doubleBack2"]);
+      const failed = entriesOf(doubleRows({ status: "failed", message: "not running" }, "double2"));
+      expect(failed.at(-1)?.action).toBe("doublePartners2");
+      expect(entriesOf(doubleRows({ status: "list", partners: [] }, "double2")).at(0)?.label).toBe("No partner found");
+    });
+  });
 });
 
 describe("Calculate 10 Best Transition Possibilities", () => {

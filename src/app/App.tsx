@@ -1919,14 +1919,16 @@ function AppBody() {
   const partnerPick = stickDefaults.partnerPick;
   const partnerOrder = stickDefaults.partnerOrder;
   const partnerScoreColumn = stickDefaults.partnerScoreColumn;
+  const partnerTwoLists = stickDefaults.partnerTwoLists;
   useEffect(() => {
     void (async () =>
       (await getBackend()).setDoubleSettings(partnerListLength, partnersNarrowed, {
         pick: partnerPick,
         order: partnerOrder,
         score: partnerScoreColumn,
+        two: partnerTwoLists,
       }))();
-  }, [partnerListLength, partnersNarrowed, partnerPick, partnerOrder, partnerScoreColumn]);
+  }, [partnerListLength, partnersNarrowed, partnerPick, partnerOrder, partnerScoreColumn, partnerTwoLists]);
   // And the folders kept in an order, with the language their names are compared in: a list made in one by the searcher or over LINK
   // is put where the order puts it there, with this window not even open on it.
   useEffect(() => {

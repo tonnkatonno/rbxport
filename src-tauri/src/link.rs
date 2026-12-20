@@ -384,6 +384,23 @@ impl Source for StateSource {
         self.partners(seed, crate::double_partners::Kind::Transition)
     }
 
+    /// What the user's two lists of doubles are picked by, for the names a player shows; none while the user has one list.
+    fn double_list_words(&self) -> Option<[&'static str; 2]> {
+        let settings = *self.0.upgrade()?.double_settings.lock();
+        settings.two.then(|| [settings.pick.word(), settings.pick.other().word()])
+    }
+
+    /// The best double-drop partners of a track picked the other way: the second of the user's two lists of doubles, from the
+    /// searcher; none when the user has one list, or when the searcher is not running.
+    fn second_double_partners(&self, seed: u32) -> Vec<u32> {
+        let Some(state) = self.0.upgrade() else { return Vec::new() };
+        let settings = *state.double_settings.lock();
+        if !settings.two {
+            return Vec::new();
+        }
+        self.partners_by(seed, crate::double_partners::Kind::Double, settings.second())
+    }
+
     fn artist_role_names(&self, role: rbl_link::ArtistRole) -> Vec<(u32, String)> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
         let role = match role {
@@ -446,11 +463,17 @@ impl StateSource {
     /// hold and from the part of the library the user chose; none when it is not running.
     fn partners(&self, seed: u32, kind: crate::double_partners::Kind) -> Vec<u32> {
         let Some(state) = self.0.upgrade() else { return Vec::new() };
+        let settings = *state.double_settings.lock();
+        self.partners_by(seed, kind, settings)
+    }
+
+    /// [`Self::partners`] with these settings: the second list of doubles is asked with the other pick.
+    fn partners_by(&self, seed: u32, kind: crate::double_partners::Kind, settings: crate::double_partners::Settings) -> Vec<u32> {
+        let Some(state) = self.0.upgrade() else { return Vec::new() };
         let Ok(library) = state.library() else { return Vec::new() };
         if !crate::double_partners::listening() {
             return Vec::new();
         }
-        let settings = *state.double_settings.lock();
         crate::double_partners::partner_ids(&library, seed, kind, settings)
     }
 

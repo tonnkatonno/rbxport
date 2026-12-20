@@ -284,6 +284,12 @@ export interface DjSystemPreferences {
    */
   partnerScoreColumn: boolean;
   /**
+   * Two lists of doubles instead of one, in the track menu and in a CDJ's extras folder: the one picked by `partnerPick`, and a second
+   * picked by the other of the ear's percentage and the score (after a random pick, the ear's). Opening the second works out its scores
+   * the first time, which takes a little longer.
+   */
+  partnerTwoLists: boolean;
+  /**
    * The folders of playlists kept in an order (Order by in the tree's menu), by folder id; `root` is the Playlists heading. A
    * list made in one is put where the order puts it, whoever makes it and after a restart. The ids are only good for the library
    * they were chosen in.
@@ -489,6 +495,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
     partnerPick: "ear",
     partnerOrder: "ear",
     partnerScoreColumn: true,
+    partnerTwoLists: false,
     folderOrders: {},
   },
   usbExport: { deleteUnlistedMusic: false, maximumCompatibility: false, conversionFormat: "wav", verifyAllFiles: false, importButtonCues: true, importButtonHistory: true, importButtonSettings: false, importButtonRatings: true },
@@ -694,6 +701,7 @@ export function sanitisePreferences(value: unknown): Preferences {
       partnerPick: oneOf(dj.partnerPick, PARTNER_PICKS, d.djSystem.partnerPick),
       partnerOrder: oneOf(dj.partnerOrder, PARTNER_ORDERS, d.djSystem.partnerOrder),
       partnerScoreColumn: bool(dj.partnerScoreColumn, d.djSystem.partnerScoreColumn),
+      partnerTwoLists: bool(dj.partnerTwoLists, d.djSystem.partnerTwoLists),
       folderOrders: folderOrdersOf(dj.folderOrders),
     },
     advanced: {

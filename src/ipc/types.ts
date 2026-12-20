@@ -229,6 +229,11 @@ export interface PartnerChoice {
   order: PartnerOrder;
   /** Whether the track menu shows the pair score as a column. The score is shown anyway where the list is picked or ordered by it. */
   score: boolean;
+  /**
+   * Whether there are two lists of doubles, in the track menu and in a CDJ's extras folder: the one picked by `pick`, and a second
+   * picked by the other of the ear's percentage and the score. Left out, the backend keeps what it had.
+   */
+  two?: boolean;
 }
 
 /** One track the double-drop searcher names for a seed, as this library holds it. */
@@ -1169,9 +1174,10 @@ export interface Backend {
   /**
    * The best double-drop partners of a track, from the double-drop searcher
    * that runs next to this program: the tracks of this library that fit it
-   * best, best first. Fails, saying so, when the searcher is not running.
+   * best, best first. `second` asks for the second of the two lists a user may have, picked by the other of the ear's percentage and
+   * the score (`otherPick`). Fails, saying so, when the searcher is not running.
    */
-  doublePartners(trackId: string, limit?: number): Promise<DoublePartners>;
+  doublePartners(trackId: string, limit?: number, second?: boolean): Promise<DoublePartners>;
   /**
    * The best tracks to play after a track, from the same searcher: the ones
    * that fit it best as the next track of a mix, best first. The answer has

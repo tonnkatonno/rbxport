@@ -10,6 +10,7 @@
  * parity test once `rbl-index` lands.
  */
 import { TRACK_SEARCH_OPTIONS, type TrackSearchField } from "@/lib/search";
+import { otherPick } from "@/lib/partnerPick";
 import theme from "@/styles/theme";
 import { rowMemoryCueColours } from "@/lib/memoryCueColours";
 
@@ -587,8 +588,10 @@ export function createMockBackend(options: MockOptions = {}): Backend {
   const mockNarrowing = () => (doubleSettings.narrowed ? { playlists: 6, tracks: 3455 } : null);
   // The doubles of the preview: ten or so of its own tracks, picked and ordered as the settings say, with a pair score where one is
   // wanted (the column, or a pick or an order by it), as the searcher has it.
-  const mockDoubles = (trackId: string, limit: number | undefined): DoublePartners => {
-    const { pick, order, score } = doubleSettings;
+  const mockDoubles = (trackId: string, limit: number | undefined, second = false): DoublePartners => {
+    const { order, score } = doubleSettings;
+    // The second of two lists is picked by the other figure.
+    const pick = second ? otherPick(doubleSettings.pick) : doubleSettings.pick;
     const scored = pick === "score" || order === "score" || score;
     const found = all
       .filter((row) => row.id !== trackId && row.missing !== true && row.analysed > 0)
@@ -2584,7 +2587,7 @@ export function createMockBackend(options: MockOptions = {}): Backend {
     openNextWindow: () => wait(false),
     suggestNext: (playlist) => wait({ playlistId: playlist, playlistName: "Preview", tracks: [], seed: null, items: [] }),
     // A browser has no searcher next to it: ten of the preview's own tracks, after a pause long enough to see the spinner.
-    doublePartners: (trackId, limit) => new Promise((resolve) => setTimeout(() => resolve(mockDoubles(trackId, limit)), 900)),
+    doublePartners: (trackId, limit, second) => new Promise((resolve) => setTimeout(() => resolve(mockDoubles(trackId, limit, second === true)), 900)),
     // The same, for the tracks that follow: from the other end of the preview's list, and with no ear's percentage, as the real answer has none.
     transitionPartners: (trackId, limit) =>
       new Promise((resolve) =>

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { DoublePartner, DoublePartners, RowDto } from "@/ipc/types";
 
-const doublePartners = vi.fn<(trackId: string, limit?: number) => Promise<DoublePartners>>();
+const doublePartners = vi.fn<(trackId: string, limit?: number, second?: boolean) => Promise<DoublePartners>>();
 const transitionPartners = vi.fn<(trackId: string, limit?: number) => Promise<DoublePartners>>();
 vi.mock("@/ipc/client", () => ({ getBackend: () => Promise.resolve({ doublePartners, transitionPartners }) }));
 
@@ -64,6 +64,48 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+});
+
+describe("the second of two lists of doubles", () => {
+  it("asks the searcher for the list picked the other way, and the first list as it always did", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps({ kind: "double2", count: 25 }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(doublePartners).toHaveBeenCalledTimes(1);
+    expect(doublePartners).toHaveBeenCalledWith("10", 25, true);
+    expect(transitionPartners).not.toHaveBeenCalled();
+    act(() => latest.reset());
+    render(deps({ count: 25 }));
+    act(() => latest.start("10"));
+    await settle();
+    expect(doublePartners).toHaveBeenLastCalledWith("10", 25);
+  });
+
+  it("is a list of doubles for its header and its notes, picked by what its entry says", async () => {
+    doublePartners.mockResolvedValue(answer({ scoring: { model: true, scored: 2, pending: 3 }, partners: [{ ...partner("20", 87.4), pairScore: 71 }, partner("30", 60)] }));
+    render(deps({ kind: "double2", pickedBy: "score", orderedBy: "score" }));
+    act(() => latest.start("10"));
+    await settle();
+    const menu = latest.menu;
+    expect(menu.status).toBe("list");
+    if (menu.status !== "list") return;
+    expect(menu.columns).toEqual({ picked: "Best by score", score: true, sortedBy: "score" });
+    expect(menu.note).toBe("3 scores still being worked out: open the list again in a minute");
+  });
+
+  it("picks a partner and sends it to a player as the first list does", async () => {
+    doublePartners.mockResolvedValue(answer());
+    render(deps({ kind: "double2" }));
+    act(() => latest.start("10"));
+    await settle();
+    act(() => latest.pick("20"));
+    expect(latest.menu.status).toBe("where");
+    act(() => latest.load("deck2"));
+    expect(onLoadDeck).toHaveBeenCalledWith("b", expect.objectContaining({ id: "20" }));
+    act(() => latest.back());
+    expect(latest.menu.status).toBe("list");
+  });
 });
 
 describe("Calculate 10 Best Double Possibilities", () => {

@@ -10,13 +10,15 @@
 //!
 //! A player asks the same questions through [`partner_ids`]: the `extras` folder of the player's PLAYLIST menu starts with two
 //! lists for each deck that holds a track of ours, one of doubles and one of transitions (`rbl_link`'s catalog), and each list
-//! is the answer, cut to the length the user chose.
+//! is the answer, cut to the length the user chose. A user who wants two lists of doubles ([`Settings::two`]) has three: the
+//! doubles picked by what the user chose, and the doubles picked by the other ([`Pick::other`]).
 //!
 //! These things are the user's to choose ([`Settings`], from Preferences): how long the lists are, whether the searcher's own
 //! narrowing of the library (the part its REVIEW picks its pairs from) holds for them, what the best ones are picked by ([`Pick`]:
 //! the ear's percentage, the pair score of the searcher's double bar, or any that fit), what the list is ordered by when it is
-//! shown ([`Order`]), and whether the menu shows the pair score as a column. The window sends them when it starts and
-//! whenever they change, as it does for [`crate::newest_first`], and the menu and the players read them from here.
+//! shown ([`Order`]), whether the menu shows the pair score as a column, and whether there are two lists of doubles instead of
+//! one. The window sends them when it starts and whenever they change, as it does for [`crate::newest_first`], and the menu and
+//! the players read them from here.
 //!
 //! The searcher is reached over the loopback with plain HTTP/1.0, written out below. It is one request to one program on
 //! this computer; an HTTP client for it would be a dependency for the sake of a few lines.
@@ -101,6 +103,24 @@ impl Pick {
             _ => Self::Ear,
         }
     }
+
+    /// What the second list of a user who wants two is picked by: the other of the ear's percentage and the score, so the two
+    /// lists differ; after a random pick, the ear's percentage.
+    pub fn other(self) -> Self {
+        match self {
+            Self::Ear => Self::Score,
+            Self::Score | Self::Random => Self::Ear,
+        }
+    }
+
+    /// The word a player's screen has for it, in the name of a list.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Ear => "ear",
+            Self::Score => "score",
+            Self::Random => "random",
+        }
+    }
 }
 
 /// What a list of doubles is ordered by when it is shown, after the best have been picked.
@@ -140,11 +160,13 @@ pub struct Settings {
     pub order: Order,
     /// Whether the track menu shows the pair score as a column, which has the searcher work the scores out.
     pub score: bool,
+    /// Whether there are two lists of doubles: the one picked by `pick`, and the one picked by the other ([`Settings::second`]).
+    pub two: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { length: DEFAULT_LIMIT, narrowed: true, pick: Pick::default(), order: Order::default(), score: true }
+        Self { length: DEFAULT_LIMIT, narrowed: true, pick: Pick::default(), order: Order::default(), score: true, two: false }
     }
 }
 
@@ -161,14 +183,26 @@ impl Settings {
         Self { pick, order, score, ..self }
     }
 
+    /// These settings with two lists of doubles, or one.
+    #[must_use]
+    pub fn with_two(self, two: bool) -> Self {
+        Self { two, ..self }
+    }
+
+    /// The settings of the second list of doubles: the same, but picked by the other of the ear's percentage and the score.
+    #[must_use]
+    pub fn second(self) -> Self {
+        Self { pick: self.pick.other(), ..self }
+    }
+
     /// Whether the answer needs the searcher to work pair scores out: a list that shows them, or one picked or ordered by them.
     fn wants_scores(self, column: bool) -> bool {
         self.pick == Pick::Score || self.order == Order::Score || (column && self.score)
     }
 }
 
-/// The lists' settings, as Preferences keep them. The window sends them when it starts and whenever they change. `pick`, `order`
-/// and `score` come as text and a flag, and a window that does not send them (an older one) leaves them as they were.
+/// The lists' settings, as Preferences keep them. The window sends them when it starts and whenever they change. `pick`, `order`,
+/// `score` and `two` come as text and flags, and a window that does not send them (an older one) leaves them as they were.
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value, reason = "Tauri's State extractor is injected by value")]
 pub fn set_double_settings(
@@ -178,13 +212,16 @@ pub fn set_double_settings(
     pick: Option<String>,
     order: Option<String>,
     score: Option<bool>,
+    two: Option<bool>,
 ) {
     let mut settings = state.double_settings.lock();
-    let chosen = Settings::new(length, narrowed).choosing(
-        pick.as_deref().map_or(settings.pick, Pick::parse),
-        order.as_deref().map_or(settings.order, Order::parse),
-        score.unwrap_or(settings.score),
-    );
+    let chosen = Settings::new(length, narrowed)
+        .choosing(
+            pick.as_deref().map_or(settings.pick, Pick::parse),
+            order.as_deref().map_or(settings.order, Order::parse),
+            score.unwrap_or(settings.score),
+        )
+        .with_two(two.unwrap_or(settings.two));
     *settings = chosen;
 }
 
@@ -297,14 +334,16 @@ pub struct DoublePartners {
     pub scoring: Option<Scoring>,
 }
 
-/// The best double-drop partners of a track, from the searcher.
+/// The best double-drop partners of a track, from the searcher. `second` asks for the second of the two lists a user may have
+/// (picked by the other of the ear's percentage and the score); a window that does not say asks for the first.
 #[tauri::command]
 pub async fn double_partners(
     state: State<'_, Arc<AppState>>,
     track_id: String,
     limit: Option<u32>,
+    second: Option<bool>,
 ) -> AppResult<DoublePartners> {
-    partners(&state, track_id, limit, Kind::Double).await
+    partners(&state, track_id, limit, Kind::Double, second.unwrap_or(false)).await
 }
 
 /// The best tracks to play after a track, from the searcher: Calculate 10 Best Transition Possibilities.
@@ -314,7 +353,7 @@ pub async fn transition_partners(
     track_id: String,
     limit: Option<u32>,
 ) -> AppResult<DoublePartners> {
-    partners(&state, track_id, limit, Kind::Transition).await
+    partners(&state, track_id, limit, Kind::Transition, false).await
 }
 
 async fn partners(
@@ -322,9 +361,11 @@ async fn partners(
     track_id: String,
     limit: Option<u32>,
     kind: Kind,
+    second: bool,
 ) -> AppResult<DoublePartners> {
     let library = state.library()?;
     let settings = *state.double_settings.lock();
+    let settings = if second { settings.second() } else { settings };
     let limit = limit.unwrap_or(settings.length).clamp(1, MAX_LIMIT);
     blocking(kind.command(), move || find(&library, &address(), &track_id, limit, kind, settings)).await
 }
@@ -860,8 +901,11 @@ mod tests {
 
     #[test]
     fn the_settings_start_at_ten_and_the_whole_narrowing_and_are_kept_in_range() {
-        assert_eq!(Settings::default(), Settings { length: 10, narrowed: true, pick: Pick::Ear, order: Order::Ear, score: true });
-        assert_eq!(Settings::new(25, false), Settings { length: 25, narrowed: false, pick: Pick::Ear, order: Order::Ear, score: true });
+        assert_eq!(Settings::default(), Settings { length: 10, narrowed: true, pick: Pick::Ear, order: Order::Ear, score: true, two: false });
+        assert_eq!(
+            Settings::new(25, false),
+            Settings { length: 25, narrowed: false, pick: Pick::Ear, order: Order::Ear, score: true, two: false }
+        );
         assert_eq!(Settings::new(0, true).length, 1, "none is not a list: the shortest one");
         assert_eq!(Settings::new(500, true).length, MAX_LIMIT, "more than the searcher answers with is what it answers with");
     }
@@ -936,6 +980,36 @@ mod tests {
         assert_eq!(["ear", "score", "picked", "x"].map(Order::parse), [Order::Ear, Order::Score, Order::Picked, Order::Ear]);
         let chosen = Settings::new(25, true).choosing(Pick::Random, Order::Score, false);
         assert_eq!((chosen.length, chosen.narrowed, chosen.pick, chosen.order, chosen.score), (25, true, Pick::Random, Order::Score, false));
+    }
+
+    #[test]
+    fn the_second_of_two_lists_is_picked_by_the_other_figure() {
+        assert_eq!([Pick::Ear, Pick::Score, Pick::Random].map(Pick::other), [Pick::Score, Pick::Ear, Pick::Ear]);
+        assert_eq!([Pick::Ear, Pick::Score, Pick::Random].map(Pick::word), ["ear", "score", "random"]);
+        let first = Settings::new(25, false).choosing(Pick::Ear, Order::Score, false).with_two(true);
+        let second = first.second();
+        assert_eq!(
+            (second.pick, second.length, second.narrowed, second.order, second.score, second.two),
+            (Pick::Score, 25, false, Order::Score, false, true)
+        );
+        assert_eq!(second.second().pick, Pick::Ear, "the other of the other is the first");
+        assert_eq!(Settings::default().choosing(Pick::Random, Order::Ear, true).second().pick, Pick::Ear, "after a random list, the ear's");
+        assert!(!Settings::default().two, "one list of doubles until the user asks for two");
+        assert!(!Settings::default().with_two(true).with_two(false).two);
+    }
+
+    #[test]
+    fn the_second_list_asks_the_searcher_for_the_other_pick() {
+        let first = Settings::new(10, true).choosing(Pick::Ear, Order::Ear, false).with_two(true);
+        assert_eq!(Kind::Double.ask("10", 8, 4, first, FOR_THE_MENU), json!({ "seed_id": "10", "limit": 8 }));
+        assert_eq!(
+            Kind::Double.ask("10", 8, 4, first.second(), FOR_THE_MENU),
+            json!({ "seed_id": "10", "limit": 8, "pick": "score", "shortlist": 60, "with_score": true, "score_top": 4, "score_budget": 35.0 })
+        );
+        // A player is given the second list's ids from the same question, asked of the searcher with that pick.
+        let (address, request) = searcher(http("200 OK", &json!({ "candidates": [{ "id": "30" }] }).to_string()));
+        assert_eq!(partner_ids_at(&library(), &address, 10, Kind::Double, first.second()), [30]);
+        assert!(request.join().unwrap().contains("\"pick\":\"score\""));
     }
 
     #[test]

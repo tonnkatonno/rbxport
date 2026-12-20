@@ -116,6 +116,18 @@ pub trait Source: Send + Sync {
     fn transition_partners(&self, _seed: u32) -> Vec<u32> {
         Vec::new()
     }
+    /// What the user's two lists of doubles are picked by, as the words a player's screen shows in their names (`"ear"`,
+    /// `"score"`), the first list's and then the second's. `None` while the user has one list of doubles, which is the case
+    /// unless the user asked for two.
+    fn double_list_words(&self) -> Option<[&'static str; 2]> {
+        None
+    }
+    /// The ids of the tracks that go best with `seed` as a double drop when they are picked the other way: the second of the
+    /// user's two lists of doubles ([`Self::double_list_words`]), best first, as many as for [`Self::double_partners`]. Empty
+    /// when the user has one list, or when it cannot say.
+    fn second_double_partners(&self, _seed: u32) -> Vec<u32> {
+        Vec::new()
+    }
     fn artist_role_names(&self, _role: ArtistRole) -> Vec<(u32, String)> { Vec::new() }
     fn artist_role_track_ids(&self, _role: ArtistRole, _artist: u32) -> Vec<u32> { Vec::new() }
     fn hot_cue_banks(&self, _parent: Option<u32>) -> Vec<rbl_db::details::HotCueBank> { Vec::new() }
@@ -185,36 +197,44 @@ const EXTRAS_FOLDER: &str = "extras";
 /// not one of ours ([`IndexCatalog::deck_list`]).
 const DOUBLE_LISTS: u32 = 0x7fff_ff00;
 const TRANSITION_LISTS: u32 = 0x7fff_fe00;
+const SECOND_DOUBLE_LISTS: u32 = 0x7fff_fd00;
 /// The most partners a list made for a player holds. How many it does hold is
 /// the user's choice, which the source applies when it answers; this is only
 /// the limit of what the searcher can send, so a source that sends more is cut.
 pub const MAX_PARTNERS: usize = 50;
 
 /// What a list made for a player holds: the tracks that go best with the one
-/// it holds as a double drop, or the ones that go best after it.
+/// it holds as a double drop, those picked the other way (the second of the
+/// user's two lists of doubles), or the ones that go best after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeckKind {
     Doubles,
+    SecondDoubles,
     Transitions,
 }
 
 impl DeckKind {
     /// The kinds, in the order a player's lists are offered.
-    const ALL: [Self; 2] = [Self::Doubles, Self::Transitions];
+    const ALL: [Self; 3] = [Self::Doubles, Self::SecondDoubles, Self::Transitions];
 
     /// The id its block of lists starts at.
     fn base(self) -> u32 {
         match self {
             Self::Doubles => DOUBLE_LISTS,
+            Self::SecondDoubles => SECOND_DOUBLE_LISTS,
             Self::Transitions => TRANSITION_LISTS,
         }
     }
 
-    /// What the player's screen calls the list, before the player and the track.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Doubles => "Doubles",
-            Self::Transitions => "Transitions",
+    /// What the player's screen calls the list, before the player and the track; `None` for a list that is not offered. With two
+    /// lists of doubles each says what it is picked by (`words`, [`Source::double_list_words`]); the second is only there then.
+    fn name(self, words: Option<[&'static str; 2]>) -> Option<String> {
+        match (self, words) {
+            (Self::Doubles, None) => Some("Doubles".to_owned()),
+            (Self::Doubles, Some([first, _])) => Some(format!("Doubles ({first})")),
+            (Self::SecondDoubles, Some([_, second])) => Some(format!("Doubles ({second})")),
+            (Self::SecondDoubles, None) => None,
+            (Self::Transitions, _) => Some("Transitions".to_owned()),
         }
     }
 }
@@ -1270,9 +1290,11 @@ impl IndexCatalog {
 
     /// The lists the `extras` folder starts with: for each player that holds a
     /// track of ours, one of the best doubles and one of the best transitions,
-    /// the player's two together. Each is named for its kind, the player and
-    /// the track, so the player's screen says what the list is of.
+    /// the player's two together (three, when the user has two lists of
+    /// doubles). Each is named for its kind, the player and the track, so the
+    /// player's screen says what the list is of.
     fn deck_rows(&self, library: &Library) -> Vec<Row> {
+        let words = self.source.double_list_words();
         let mut decks = self.source.partner_decks();
         decks.sort_by_key(|&(player, _)| player);
         decks.dedup_by_key(|&mut (player, _)| player);
@@ -1283,11 +1305,14 @@ impl IndexCatalog {
                 Some((player, library.title.get(row as usize)))
             })
             .flat_map(|(player, title)| {
-                DeckKind::ALL.into_iter().map(move |kind| Row::List {
-                    id: DeckList { kind, player }.id(),
-                    name: format!("{} {player} \u{b7} {title}", kind.name()),
-                    folder: false,
-                    position: 0,
+                DeckKind::ALL.into_iter().filter_map(move |kind| {
+                    let name = kind.name(words)?;
+                    Some(Row::List {
+                        id: DeckList { kind, player }.id(),
+                        name: format!("{name} {player} \u{b7} {title}"),
+                        folder: false,
+                        position: 0,
+                    })
                 })
             })
             .collect()
@@ -1321,6 +1346,7 @@ impl IndexCatalog {
     fn partner_rows_of(&self, library: &Library, seed: u32, kind: DeckKind) -> Vec<rbl_index::Row> {
         let ids = match kind {
             DeckKind::Doubles => self.source.double_partners(seed),
+            DeckKind::SecondDoubles => self.source.second_double_partners(seed),
             DeckKind::Transitions => self.source.transition_partners(seed),
         };
         ids.into_iter()
@@ -2835,8 +2861,12 @@ mod tests {
         decks: Mutex<Vec<(u8, u32)>>,
         partners: HashMap<u32, Vec<u32>>,
         transitions: HashMap<u32, Vec<u32>>,
+        /// The second list of doubles, and the words that name the two lists while the user has two.
+        second: Mutex<HashMap<u32, Vec<u32>>>,
+        words: Mutex<Option<[&'static str; 2]>>,
         asked: Mutex<Vec<u32>>,
         asked_transitions: Mutex<Vec<u32>>,
+        asked_second: Mutex<Vec<u32>>,
     }
 
     impl Source for Decked {
@@ -2859,6 +2889,13 @@ mod tests {
         fn transition_partners(&self, seed: u32) -> Vec<u32> {
             self.asked_transitions.lock().push(seed);
             self.transitions.get(&seed).cloned().unwrap_or_default()
+        }
+        fn double_list_words(&self) -> Option<[&'static str; 2]> {
+            *self.words.lock()
+        }
+        fn second_double_partners(&self, seed: u32) -> Vec<u32> {
+            self.asked_second.lock().push(seed);
+            self.second.lock().get(&seed).cloned().unwrap_or_default()
         }
     }
 
@@ -2893,8 +2930,11 @@ mod tests {
             decks: Mutex::new(decks.to_vec()),
             partners: partners.iter().map(|&(seed, ids)| (seed, ids.to_vec())).collect(),
             transitions: transitions.iter().map(|&(seed, ids)| (seed, ids.to_vec())).collect(),
+            second: Mutex::new(HashMap::new()),
+            words: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
             asked_transitions: Mutex::new(Vec::new()),
+            asked_second: Mutex::new(Vec::new()),
         });
         let catalog = IndexCatalog::new(Arc::clone(&source) as Arc<dyn Source>, Played::default());
         (catalog, source)
@@ -3033,21 +3073,86 @@ mod tests {
     }
 
     #[test]
-    fn the_ids_of_the_two_kinds_of_list_never_meet_and_never_take_a_library_list() {
+    fn with_two_lists_of_doubles_a_player_has_three_and_each_name_says_what_picked_it() {
+        let (c, source) = decked(&[(2, 11), (1, 10)], &[]);
+        *source.words.lock() = Some(["ear", "score"]);
+        let rows = c.list(&Query::Folder(1002));
+        assert_eq!(
+            names(&rows),
+            [
+                "Doubles (ear) 1 \u{b7} Zebra",
+                "Doubles (score) 1 \u{b7} Zebra",
+                "Transitions 1 \u{b7} Zebra",
+                "Doubles (ear) 2 \u{b7} Apple",
+                "Doubles (score) 2 \u{b7} Apple",
+                "Transitions 2 \u{b7} Apple",
+                "extras - Playlist",
+                "Newest"
+            ]
+        );
+        assert_eq!(
+            ids(&rows),
+            [
+                DOUBLE_LISTS + 1,
+                SECOND_DOUBLE_LISTS + 1,
+                TRANSITION_LISTS + 1,
+                DOUBLE_LISTS + 2,
+                SECOND_DOUBLE_LISTS + 2,
+                TRANSITION_LISTS + 2,
+                1002,
+                1003
+            ]
+        );
+        // The words follow what the user picked the first list by, and the menu is made again each time it is asked for.
+        *source.words.lock() = Some(["score", "ear"]);
+        assert_eq!(names(&c.list(&Query::Folder(1002)))[..2], ["Doubles (score) 1 \u{b7} Zebra", "Doubles (ear) 1 \u{b7} Zebra"]);
+        // Back to one list: the second is not offered, and the first is named as it always was.
+        *source.words.lock() = None;
+        assert_eq!(names(&c.list(&Query::Folder(1002)))[..2], ["Doubles 1 \u{b7} Zebra", "Transitions 1 \u{b7} Zebra"]);
+    }
+
+    #[test]
+    fn the_second_list_of_doubles_is_its_own_search() {
+        let (c, source) = decked(&[(1, 10)], &[(10, &[12, 11])]);
+        *source.words.lock() = Some(["ear", "score"]);
+        source.second.lock().insert(10, vec![11, 99, 12, 10]);
+        let track = |id, position| Row::Track { id, position };
+        // The second list's own answer, in its order; the track the library lacks and the seed itself are left out.
+        assert_eq!(playlist_tracks(&c, SECOND_DOUBLE_LISTS + 1), vec![track(11, 1), track(12, 2)]);
+        assert_eq!(*source.asked_second.lock(), [10]);
+        assert!(source.asked.lock().is_empty(), "the first list was not asked for");
+        assert_eq!(ids(&playlist_tracks(&c, DOUBLE_LISTS + 1)), [12, 11], "and the first list is the first search's");
+        assert_eq!(*source.asked_second.lock(), [10], "the first list did not ask the second question");
+        // Counted as a smart list is, not as a stored one, and made again each time.
+        assert!(!c.listed(&TrackScope::Playlist(SECOND_DOUBLE_LISTS + 1)));
+        *source.decks.lock() = vec![(1, 11)];
+        assert_eq!(playlist_tracks(&c, SECOND_DOUBLE_LISTS + 1), Vec::<Row>::new(), "no answer for the track it holds now");
+        // A player that holds nothing, and one that never did, have nothing.
+        *source.decks.lock() = Vec::new();
+        assert_eq!(playlist_tracks(&c, SECOND_DOUBLE_LISTS + 1), Vec::<Row>::new());
+        assert_eq!(playlist_tracks(&c, SECOND_DOUBLE_LISTS + 2), Vec::<Row>::new());
+    }
+
+    #[test]
+    fn the_ids_of_the_kinds_of_list_never_meet_and_never_take_a_library_list() {
         let list = |kind, player| DeckList { kind, player };
         for player in [1_u8, 2, 6, 255] {
             for kind in DeckKind::ALL {
                 assert_eq!(DeckList::of(list(kind, player).id()), Some(list(kind, player)));
             }
             assert_ne!(list(DeckKind::Doubles, player).id(), list(DeckKind::Transitions, player).id());
+            assert_ne!(list(DeckKind::Doubles, player).id(), list(DeckKind::SecondDoubles, player).id());
+            assert_ne!(list(DeckKind::SecondDoubles, player).id(), list(DeckKind::Transitions, player).id());
         }
         // The first id of a block is no player's, nor is the one before the first block or after the last.
-        for id in [DOUBLE_LISTS, TRANSITION_LISTS, TRANSITION_LISTS - 1, 0, 1000, u32::MAX] {
+        for id in [DOUBLE_LISTS, TRANSITION_LISTS, SECOND_DOUBLE_LISTS, SECOND_DOUBLE_LISTS - 1, 0, 1000, u32::MAX] {
             assert_eq!(DeckList::of(id), None, "{id:#x}");
         }
-        // The last id of the transitions' block is a player's; the next one is the first of the doubles', which is no player's.
-        assert!(DeckList::of(TRANSITION_LISTS + 255).is_some());
-        assert_eq!(DeckList::of(TRANSITION_LISTS + 256), None);
+        // The last id of a block is a player's; the next one is the first of the block above, which is no player's.
+        for last in [SECOND_DOUBLE_LISTS + 255, TRANSITION_LISTS + 255] {
+            assert!(DeckList::of(last).is_some(), "{last:#x}");
+            assert_eq!(DeckList::of(last + 1), None, "{:#x}", last + 1);
+        }
         // A library's own list that has such an id is its own list, not one of ours.
         let mut lib = library();
         let own = add_playlist(&mut lib, "Mine", &[1]);

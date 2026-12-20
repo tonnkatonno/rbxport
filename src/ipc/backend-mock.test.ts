@@ -247,6 +247,23 @@ describe("mock edits", () => {
     expect((await backend.doublePartners(seed)).partners).toHaveLength(6);
   });
 
+  it("answers the second of two lists of doubles picked the other way", async () => {
+    const backend = createMockBackend({ trackCount: 80 });
+    const seed = "100000";
+    await backend.setDoubleSettings(12, true, { pick: "ear", order: "ear", score: true, two: true });
+    const first = await backend.doublePartners(seed, 12);
+    const second = await backend.doublePartners(seed, 12, true);
+    const ids = (found: Awaited<ReturnType<typeof backend.doublePartners>>) => found.partners.map((p) => p.row.id);
+    // The first is the ear's best; the second the score's, so they are not the same twelve.
+    expect(new Set(ids(second))).not.toEqual(new Set(ids(first)));
+    expect(second.scoring).not.toBeNull();
+    // Picked by the score, the second list is the ear's.
+    await backend.setDoubleSettings(12, true, { pick: "score", order: "ear", score: true, two: true });
+    expect(new Set(ids(await backend.doublePartners(seed, 12, true)))).toEqual(new Set(ids(first)));
+    // Asked for the first list without saying so, it is the first list.
+    expect(ids(await backend.doublePartners(seed, 12, false))).toEqual(ids(await backend.doublePartners(seed, 12)));
+  });
+
   it("bumps the generation on every edit, as a real write does", async () => {
     const backend = createMockBackend({ trackCount: 20 });
     const first = await backend.edits.createPlaylist("A", TREE_ROOT);

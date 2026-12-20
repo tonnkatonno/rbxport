@@ -356,7 +356,7 @@ async function realBackend(): Promise<Backend> {
     setPlayerTagPlaylist: (playlist) => invoke<void>("set_player_tag_playlist", { playlist }),
     setNewestFirstPlaylists: (playlists) => invoke<void>("set_newest_first_playlists", { playlists }),
     setDoubleSettings: (length, narrowed, choice) =>
-      invoke<void>("set_double_settings", { length, narrowed, pick: choice?.pick, order: choice?.order, score: choice?.score }),
+      invoke<void>("set_double_settings", { length, narrowed, pick: choice?.pick, order: choice?.order, score: choice?.score, two: choice?.two }),
     setFolderOrders: (orders, language) => invoke<void>("set_folder_orders", { orders, language: language ?? null }),
     referenceStickSettings: () => invoke<ReferenceStickSettings>("reference_stick_settings"),
     listDevices: () => invoke<Device[]>("list_devices"),
@@ -592,7 +592,7 @@ async function realBackend(): Promise<Backend> {
       return true;
     },
     suggestNext: (playlist, seed, mode, limit) => invoke<NextResult>("suggest_next", { playlist, seed, mode, limit: limit ?? null }),
-    doublePartners: (trackId, limit) => invoke<DoublePartners>("double_partners", { trackId, limit: limit ?? null }),
+    doublePartners: (trackId, limit, second) => invoke<DoublePartners>("double_partners", { trackId, limit: limit ?? null, second: second ?? null }),
     transitionPartners: (trackId, limit) => invoke<DoublePartners>("transition_partners", { trackId, limit: limit ?? null }),
     buildNext: (playlist, seed, pattern, length, variety) => invoke<NextBuild>("build_next", { playlist, seed, pattern, length, variety }),
     gridAbStatus: () => invoke<GridAbStatus>("grid_ab_status"),

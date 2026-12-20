@@ -116,6 +116,17 @@ change takes effect at once; nothing has to be restarted.
   list picked or ordered by the score shows the column either way. The lists
   on a player have no columns, so this does not show there; picking and
   ordering by the score does hold, with only a few seconds for the scoring.
+- **Two lists of doubles**, off at first: the track menu gets a second
+  *Calculate … Best Double Possibilities* entry, and a player's **extras**
+  folder a second list of doubles, so you can look at both ways of picking at
+  once. The first entry is picked by what **Pick the best by** says; the
+  second by the other of the ear's percentage and the score (after a random
+  pick, by the ear's). With the setting on, each entry says what it is picked
+  by in brackets: *Calculate 25 Best Double Possibilities (by ear %)* and *…
+  (by score)*. They are two separate asks, each opened on its own: the second
+  costs nothing until you open it, and then it scores its candidates the
+  first time for a track, which takes longer (the pairs the first list scored
+  are not worked out again). Transitions are not affected.
 
 ## On a player
 
@@ -127,7 +138,10 @@ LINK on and the RBX source selected:
    there are two rows for each player that holds a track of ours: **Doubles 1
    · Title** and **Transitions 1 · Title**, then the same for player 2, and so
    on. The number is the player and the title is the track the list is made
-   for.
+   for. With **Two lists of doubles** on there are three: **Doubles (ear) 1 ·
+   Title**, **Doubles (score) 1 · Title** and **Transitions 1 · Title**; the
+   words in brackets say what each list is picked by, the first by what you
+   chose and the second by the other.
 3. Open a row. The player waits while the searcher works (a second or less),
    then lists the best of that track, best first, as many as you set: the
    tracks that fit it as a double drop for a Doubles row, the tracks that fit

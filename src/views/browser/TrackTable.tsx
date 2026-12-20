@@ -38,6 +38,7 @@ import { RecordIcon } from "@/components/icons";
 import { EXTRA_COLUMNS, reorderTarget, type ColumnKey, type ColumnSpec } from "@/lib/columns";
 import { COLOR_NAMES } from "@/lib/trackFilter";
 import { browseListVars, browseScale, formatKey } from "@/lib/preferences";
+import { otherPick } from "@/lib/partnerPick";
 import { trafficLightLit, type TrafficLightReach } from "@/lib/camelot";
 import { TickIcon } from "@/components/icons";
 import type { ArtworkMode, TrafficLightSource } from "@/lib/session";
@@ -1840,6 +1841,20 @@ export const TrackTable = memo(function TrackTable({
     onLoadLink: (player, trackId) => onLoadOnLink?.(player, trackId),
   });
   /**
+   * The second of two lists of doubles, for a user who asked for two: picked by the other of the ear's percentage and the score. Its own
+   * state, so the entries do not share a list; the menu shows it only while the setting is on.
+   */
+  const double2 = useDoublePartners({
+    kind: "double2",
+    count: preferences.djSystem.partnerListLength,
+    pickedBy: otherPick(preferences.djSystem.partnerPick),
+    orderedBy: preferences.djSystem.partnerOrder,
+    decks: players,
+    links: linkPlayers ?? NO_LINK_PLAYERS,
+    onLoadDeck: (deck, row) => onLoadTrack?.(deck, row),
+    onLoadLink: (player, trackId) => onLoadOnLink?.(player, trackId),
+  });
+  /**
    * Calculate 10 Best Transition Possibilities: the same steps for the tracks
    * that fit best after the one right-clicked. Its own state, so the two
    * entries do not share a list.
@@ -2460,8 +2475,10 @@ export const TrackTable = memo(function TrackTable({
             tagList: spec.source.kind === "tagList",
             explorer: spec.source.kind === "folder",
             double: double.menu,
+            ...(preferences.djSystem.partnerTwoLists ? { double2: double2.menu } : {}),
             transition: transition.menu,
             partnerCount: preferences.djSystem.partnerListLength,
+            partnerPick: preferences.djSystem.partnerPick,
           })}
           title={trackMenu.row.missing === true ? MISSING_TRACK_TITLE : undefined}
           label="Track"
@@ -2492,6 +2509,15 @@ export const TrackTable = memo(function TrackTable({
               double.load(action.slice("doubleLoad:".length));
               return;
             }
+            // The second of two lists of doubles has the same steps, with a 2.
+            if (action.startsWith("doublePick2:")) {
+              double2.pick(action.slice("doublePick2:".length));
+              return;
+            }
+            if (action.startsWith("doubleLoad2:")) {
+              double2.load(action.slice("doubleLoad2:".length));
+              return;
+            }
             // The transition entry is the same, for what follows the track.
             if (action.startsWith("transitionPick:")) {
               transition.pick(action.slice("transitionPick:".length));
@@ -2507,6 +2533,12 @@ export const TrackTable = memo(function TrackTable({
                 break;
               case "doubleBack":
                 double.back();
+                break;
+              case "doublePartners2":
+                double2.start(trackMenu.row.id);
+                break;
+              case "doubleBack2":
+                double2.back();
                 break;
               case "transitionPartners":
                 transition.start(trackMenu.row.id);
@@ -2579,6 +2611,7 @@ export const TrackTable = memo(function TrackTable({
           onClose={() => {
             setTrackMenu(null);
             double.reset();
+            double2.reset();
             transition.reset();
           }}
         />

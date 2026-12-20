@@ -7,7 +7,8 @@
  * ones a given selection cannot do — a menu that is half the length of the
  * real one is a menu people have to relearn later.
  */
-import type { FolderOrder } from "@/ipc/types";
+import type { FolderOrder, PartnerPick } from "@/ipc/types";
+import { otherPick, pickedByWords } from "./partnerPick";
 
 /**
  * What an entry does, or `null` for one that is only drawn.
@@ -44,6 +45,11 @@ export type TrackAction =
   | "doubleBack"
   /** Ours: the player the picked partner goes to, as `deck1`, `deck2` or `link3`. */
   | `doubleLoad:${string}`
+  /** Ours: the same four steps for the second of two lists of doubles, picked by the other figure. */
+  | "doublePartners2"
+  | `doublePick2:${string}`
+  | "doubleBack2"
+  | `doubleLoad2:${string}`
   /** Ours: ask the searcher for the ten best tracks to play after the track, as its next track in a mix. */
   | "transitionPartners"
   /** Ours: one of those picked, by its track id; the menu then asks which player. */
@@ -728,8 +734,17 @@ export function trackMenuFor(
   // In the Explorer, rekordbox draws no Convert Memory Cues to Hot Cues row,
   // over an imported file or a loose one [OBS 7, Winrig 2026-10-08].
   // `partnerCount` is how many partners the two Calculate entries ask for (Preferences › Advanced › Double Possibilities):
-  // it is in their labels.
-  options: { tagList?: boolean; explorer?: boolean; double?: DoubleMenu; transition?: DoubleMenu; partnerCount?: number } = {},
+  // it is in their labels. `double2`, given only when the user wants two lists of doubles, is the second one's submenu: the
+  // menu then has a second Calculate entry for it, and both say what they are picked by (`partnerPick` is the first's).
+  options: {
+    tagList?: boolean;
+    explorer?: boolean;
+    double?: DoubleMenu;
+    double2?: DoubleMenu;
+    transition?: DoubleMenu;
+    partnerCount?: number;
+    partnerPick?: PartnerPick;
+  } = {},
 ): readonly MenuRow<TrackAction>[] {
   const every: MenuRow<TrackAction>[] = [
     { label: "Load track to player 1", action: "loadPlayer1" },
@@ -749,25 +764,44 @@ export function trackMenuFor(
   const rows = options.explorer === true
     ? TRACK_MENU.filter((row) => row === SEPARATOR || row.action !== "convertMemoryCues")
     : TRACK_MENU;
-  return rows.map((row) => {
-    if (row === SEPARATOR) return row;
-    if (row.label === "Load" && decks.length > 0) return { ...row, items: decks };
+  return rows.flatMap((row): MenuRow<TrackAction>[] => {
+    if (row === SEPARATOR) return [row];
+    if (row.label === "Load" && decks.length > 0) return [{ ...row, items: decks }];
     if (row.action === "doublePartners") {
-      return { ...row, label: partnerLabel("double", options.partnerCount), items: doubleRows(options.double ?? { status: "idle" }) };
+      // Two lists: each entry says what its list is picked by, and the second has its own steps (`double2`).
+      const pick = options.partnerPick ?? "ear";
+      const two = options.double2 !== undefined;
+      const first: MenuRow<TrackAction> = {
+        ...row,
+        label: partnerLabel("double", options.partnerCount, two ? pickedByWords(pick) : undefined),
+        items: doubleRows(options.double ?? { status: "idle" }),
+      };
+      if (options.double2 === undefined) return [first];
+      return [
+        first,
+        {
+          ...row,
+          label: partnerLabel("double2", options.partnerCount, pickedByWords(otherPick(pick))),
+          action: "doublePartners2",
+          items: doubleRows(options.double2, "double2"),
+        },
+      ];
     }
     if (row.action === "transitionPartners") {
-      return {
-        ...row,
-        label: partnerLabel("transition", options.partnerCount),
-        items: doubleRows(options.transition ?? { status: "idle" }, "transition"),
-      };
+      return [
+        {
+          ...row,
+          label: partnerLabel("transition", options.partnerCount),
+          items: doubleRows(options.transition ?? { status: "idle" }, "transition"),
+        },
+      ];
     }
-    if (row.label === "Add To Playlist" && lists.length > 0) return { ...row, items: lists };
-    if (row.label === "Export Track" && sticks.length > 0) return { ...row, items: sticks };
+    if (row.label === "Add To Playlist" && lists.length > 0) return [{ ...row, items: lists }];
+    if (row.label === "Export Track" && sticks.length > 0) return [{ ...row, items: sticks }];
     if (row.label === "Remove from Playlist" && options.tagList === true) {
-      return { label: "Remove from Tag List", action: "removeFromTagList", needs: "track" };
+      return [{ label: "Remove from Tag List", action: "removeFromTagList", needs: "track" }];
     }
-    return row;
+    return [row];
   });
 }
 
@@ -819,9 +853,12 @@ export type DoubleMenu =
   /** One of them is picked: which player does it go to? */
   | { status: "where"; partner: DoubleMenuPartner; targets: readonly DoubleMenuTarget[] };
 
-/** The label of a Calculate entry: how many partners it asks for, ten unless Preferences say otherwise. */
-export function partnerLabel(kind: PartnerKind, count = 10): string {
-  return `Calculate ${count} Best ${kind === "transition" ? "Transition" : "Double"} Possibilities`;
+/**
+ * The label of a Calculate entry: how many partners it asks for, ten unless Preferences say otherwise. With two lists of doubles
+ * each entry says, in brackets, what its list is picked by (`by`).
+ */
+export function partnerLabel(kind: PartnerKind, count = 10, by?: string): string {
+  return `Calculate ${count} Best ${kind === "transition" ? "Transition" : "Double"} Possibilities${by === undefined ? "" : ` (${by})`}`;
 }
 
 /** A partner's name as the list shows it. */
@@ -829,22 +866,30 @@ export function doublePartnerName(partner: Pick<DoubleMenuPartner, "title" | "ar
   return partner.artist === "" ? partner.title : `${partner.artist} \u2013 ${partner.title}`;
 }
 
-/** Which of the two questions to the searcher a submenu is for: what plays with the track, or what plays after it. */
-export type PartnerKind = "double" | "transition";
+/**
+ * Which of the questions to the searcher a submenu is for: what plays with the track, the same picked the other way (the second of
+ * two lists of doubles, `double2`), or what plays after it.
+ */
+export type PartnerKind = "double" | "double2" | "transition";
 
 /** The action that asks the searcher, for the entry of `kind`; also the one a failed ask offers again. */
 function askAction(kind: PartnerKind): TrackAction {
-  return kind === "transition" ? "transitionPartners" : "doublePartners";
+  return kind === "transition" ? "transitionPartners" : kind === "double2" ? "doublePartners2" : "doublePartners";
 }
 
 /** The action of picking the partner `id` from the list of `kind`. */
 function pickAction(kind: PartnerKind, id: string): TrackAction {
-  return kind === "transition" ? `transitionPick:${id}` : `doublePick:${id}`;
+  return kind === "transition" ? `transitionPick:${id}` : kind === "double2" ? `doublePick2:${id}` : `doublePick:${id}`;
 }
 
 /** The action of loading the picked partner into the player `token` names. */
 function loadAction(kind: PartnerKind, token: string): TrackAction {
-  return kind === "transition" ? `transitionLoad:${token}` : `doubleLoad:${token}`;
+  return kind === "transition" ? `transitionLoad:${token}` : kind === "double2" ? `doubleLoad2:${token}` : `doubleLoad:${token}`;
+}
+
+/** The action of going back from the question "which player" to the list of `kind`. */
+function backAction(kind: PartnerKind): TrackAction {
+  return kind === "transition" ? "transitionBack" : kind === "double2" ? "doubleBack2" : "doubleBack";
 }
 
 /**
@@ -912,7 +957,7 @@ export function doubleRows(menu: DoubleMenu, kind: PartnerKind = "double"): read
             }))
           : [{ label: "No player to load into (open a deck, or turn LINK on)", action: null } satisfies MenuEntry<TrackAction>]),
         SEPARATOR,
-        { label: "Back to the list", action: kind === "transition" ? "transitionBack" : "doubleBack", keepOpen: true },
+        { label: "Back to the list", action: backAction(kind), keepOpen: true },
       ];
     default:
       return [];
