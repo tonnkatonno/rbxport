@@ -109,6 +109,28 @@ command, ours taken or one of its own at the deck, nor when it does not answer
 at all; and while a deck is to be asked again, what it holds is not sent over
 the load (`hand_over_stems` leaves it be).
 
+Four days of the debug logs (2026-12-17 to 20, 141 load commands answered)
+say what the declines are: 28 were declined (20%), 113 taken. They come in
+runs of up to eight within some 25 seconds after a deck has joined the link
+again, and one second after a deck has reached `Cued` on another load; a load
+asked in such a run was taken 27 to 38 seconds after the join. Four commands
+in all went through the four asks without being taken, and each was taken by
+the next ask a half minute later. So a deck that is **not playing** goes on
+being asked: every three seconds after the fourth ask, for 45 seconds from the
+first (`ASK_FOR`, `ASK_AGAIN_LATER` in `crates/rbl-link/src/lib.rs`). A deck
+that is playing keeps the four asks, as a load starts a track over and a late
+one would cut into what is on air; it is not found in the beacon's list of
+players that are playing, which is where the rule is read from.
+
+A load asked for a deck that has **not mounted the library yet** is no longer
+an error (the status bar said "The player could not be told to load that track:
+player N has not mounted the library yet", 4 times on 2026-12-19, three of
+them shown to the person as an error). It waits: the newest such load of a
+deck is kept and sent the moment the deck has mounted, for as long as a minute
+(`LinkExport::send_waiting_loads`, called by the reporter thread each tick; a
+deck that has not mounted by then drops it). A load asked for a player that
+is not on the link at all is still an error.
+
 LINK has no command that moves a player's playhead: the load command names a
 track and nothing else. What does move it is the player's own `AUTO CUE` on
 `MEMORY`, which cues a track it loads at its first memory cue. So a track at
@@ -262,6 +284,44 @@ track marks it and clears both. A library that has none has no file.
 `RBXPORT_AUTO_STEMS=0` turns it off. Without the stem maker, or with
 `RBXPORT_LINK_STEMS=0`, nothing happens.
 
+### Stems made ahead
+
+A track that is loaded without stems has them about 16 seconds later (median
+of 118 turns on 2026-12-17 to 20: 15.9 s from the track being asked for to the
+stem bank holding it, 18.0 s to the status bar's "ready"; the longest 31 s),
+and a deck that was sent the track a second time, with them, has them at about
+16 s as well. That is too late for a set that moves on at the pace of neuro
+drum and bass. So when a deck has a track in, the first few tracks of each list
+that deck would show for it (the doubles, the second doubles when there are two
+lists, the transitions) are put in the same queue, behind every track a deck
+has had or played (`stems::ahead`, `Queue::later` in
+`src-tauri/src/stems/auto.rs`). The searcher is asked for those lists on a
+thread of its own, with the same settings, and the same question, as when a
+player opens them; those that have stems, or whose stems someone took off, are
+left out. The lists take turns rank by rank, the deck loaded last first, and at
+most 24 tracks wait. A track a deck has in is taken out of the queue as one
+made ahead and made first; a track made ahead stops waiting for the turn as
+soon as a deck is waiting for one, and goes back to the front of its queue.
+One that is being made when a deck asks is finished first (a separation cannot
+be taken back without losing its minutes).
+
+The same questions to the searcher warm its pair-score cache, so the list the
+player then opens is answered from it.
+
+`RBXPORT_STEMS_AHEAD=n` is how many tracks of each list are made, 3 unless set,
+at most 10, `0` for none. A track made ahead takes about 270 MB on this
+computer (the stem bank holds 190 MB of it, the shared store 77 MB), and the
+bank leaves 10 GB of the disk free as before. The status bar says "Making stems
+ahead for …" and "Stems ready ahead for …", and a track that cannot have stems
+is not reported as a failure when nobody had loaded it.
+
+What cannot be done from here: the mod reads a track's stems when it loads the
+track, and its `STEMS` panel is opened by a touch on the player; the LINK
+protocol has neither a command for that nor a way to tell the player that stems
+have turned up for the track it is playing. A track that is playing when its
+stems are ready has them the next time it is loaded, and one at rest is sent
+again with them (above).
+
 ## The stem maker's protocol
 
 `stemkeszito gep` reads one JSON line on standard input, and writes JSON lines
@@ -315,6 +375,8 @@ stems in line with `export.pdb`, whether it is stopped or not.
 | A deck's load and its report of a play | `Source::track_loaded` and `track_played` in `crates/rbl-link/src/catalog.rs`, `StateSource` in `src-tauri/src/link.rs` |
 | Sending a load again with its stems | `Held` and `follow_load` in `crates/rbl-link/src/beacon.rs`, `hand_over_stems` in `crates/rbl-link/src/lib.rs`, the reporter in `src-tauri/src/link.rs` |
 | Stems that make themselves, `stems-auto.json` | `src-tauri/src/stems/auto.rs`, `Own` in `src-tauri/src/stems.rs` |
+| Stems made ahead for a deck's lists (`RBXPORT_STEMS_AHEAD`) | `ahead`, `candidates`, `Queue::later` in `src-tauri/src/stems/auto.rs`, `track_loaded` in `src-tauri/src/link.rs` |
+| A load that waits for the deck to mount, and goes on being asked of a deck at rest | `Waiting`, `next_wait`, `send_waiting_loads`, `next_ask`, `ASK_FOR` in `crates/rbl-link/src/lib.rs` |
 | What it says in the status bar | `stems:auto`, `onStemsAuto` in `src/ipc/client.ts`, `src/app/App.tsx` |
 | The stem player on the network | `StemPlayer` in `crates/rbl-link/src/beacon.rs` |
 | Its servers, and which loads go to it | `attach_stems` and `load_track` in `crates/rbl-link/src/lib.rs` |

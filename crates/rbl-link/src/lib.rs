@@ -205,6 +205,9 @@ pub struct LinkExport {
     /// Per player number, the load someone last asked of it, until the player
     /// has taken it ([`LinkExport::retry_declined_loads`]).
     asked: parking_lot::Mutex<HashMap<u8, Asked>>,
+    /// Per player number, the load someone asked of a player that had not
+    /// mounted the library yet, until it has ([`LinkExport::send_waiting_loads`]).
+    waiting: parking_lot::Mutex<HashMap<u8, Waiting>>,
 }
 
 /// A load someone asked of a player, kept for as long as the player may have
@@ -214,9 +217,20 @@ struct Asked {
     track: u32,
     /// It went off the stem player's USB, not from `rekordbox`.
     stem: bool,
-    /// When the last command went out, and how many have.
+    /// When the first command went out, and when the last one did, and how
+    /// many have.
+    first_sent_at: std::time::Instant,
     sent_at: std::time::Instant,
     sends: u8,
+}
+
+/// A load someone asked of a player that had not mounted the library yet: it
+/// is sent once the player has, as it was asked.
+#[derive(Debug, Clone, Copy)]
+struct Waiting {
+    track: u32,
+    /// When it was asked.
+    since: std::time::Instant,
 }
 
 /// What [`LinkExport::hand_over_stems`] keeps of one player, for the track it
@@ -279,8 +293,31 @@ const ANSWERS_BY: std::time::Duration = std::time::Duration::from_secs(2);
 const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// How many times a load someone asks for is sent to a player that does not
-/// take it, the first included.
+/// take it, the first included, when the player is playing: a load is not to
+/// land on a deck at the moment its track stops.
 const ASKS: u8 = 4;
+
+/// How long a load someone asks for goes on being asked of a player that is
+/// not playing, once it has been sent [`ASKS`] times. [OBS, 2026-12-17 to 20,
+/// CDJ-2000NXS2 1.87] Of 141 load commands 28 were declined, and nearly all
+/// of those in one of two moments: within about 25 seconds after a deck
+/// (re)joined the link, in runs of up to eight, and about a second after a
+/// deck reached `Cued`. The loads asked of a deck that had joined were taken
+/// 27 to 38 seconds after it had, so the six seconds of [`ASKS`] left three
+/// loads in four days dropped (2026-12-19 05:27, 11:16 and 2026-12-20
+/// 10:29), each taken by the next ask a half minute on.
+const ASK_FOR: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How long after a decline a player is asked again once it has been asked
+/// [`ASKS`] times and goes on being asked ([`ASK_FOR`]).
+const ASK_AGAIN_LATER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a load asked of a player that has not mounted the library waits
+/// for it to. [OBS, 2026-12-19, CDJ-2000NXS2 1.87] A deck mounts the export
+/// 6 to 9 seconds after it joins the link, and 20 to 60 seconds in all went
+/// by before the first load was asked of the decks that did (the errors of
+/// 2026-12-19 03:15, 05:27 and 11:16 were such loads).
+const WAIT_FOR_MOUNT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What is to be done about a load someone asked of a player.
 #[derive(Debug, PartialEq, Eq)]
@@ -298,8 +335,9 @@ enum Ask {
 /// What to do about `asked`, given what the player last `reply`ed and whether
 /// it has `shown` a load since the command went out. A load shown since is
 /// the command taken, whatever the player said of it, or one of its own: in
-/// either case it is not to be taken over.
-fn next_ask(asked: &Asked, reply: Option<beacon::LoadReply>, shown: bool, now: std::time::Instant) -> Ask {
+/// either case it is not to be taken over. A player that is not playing
+/// (`idle`) goes on being asked past the [`ASKS`] ([`ASK_FOR`]).
+fn next_ask(asked: &Asked, reply: Option<beacon::LoadReply>, shown: bool, idle: bool, now: std::time::Instant) -> Ask {
     if shown {
         return Ask::Done;
     }
@@ -308,14 +346,37 @@ fn next_ask(asked: &Asked, reply: Option<beacon::LoadReply>, shown: bool, now: s
         // A player that does not answer is not asked again: what it did not hear is not known.
         return if now.saturating_duration_since(asked.sent_at) < ANSWERS_BY { Ask::Wait } else { Ask::Done };
     };
+    let later = asked.sends >= ASKS;
     if !reply.declined {
         Ask::Done
-    } else if asked.sends >= ASKS {
+    } else if later && !(idle && now.saturating_duration_since(asked.first_sent_at) < ASK_FOR) {
         Ask::GiveUp
-    } else if now.saturating_duration_since(reply.at) < ASK_AGAIN_AFTER {
+    } else if now.saturating_duration_since(reply.at) < if later { ASK_AGAIN_LATER } else { ASK_AGAIN_AFTER } {
         Ask::Wait
     } else {
         Ask::Again
+    }
+}
+
+/// What is to be done about a load that waits for its player to mount the
+/// library.
+#[derive(Debug, PartialEq, Eq)]
+enum Wait {
+    /// Not yet.
+    Keep,
+    /// The player has mounted it: send the load.
+    Send,
+    /// It waited as long as it is to.
+    Drop,
+}
+
+fn next_wait(waiting: &Waiting, mounted: bool, now: std::time::Instant) -> Wait {
+    if mounted {
+        Wait::Send
+    } else if now.saturating_duration_since(waiting.since) >= WAIT_FOR_MOUNT {
+        Wait::Drop
+    } else {
+        Wait::Keep
     }
 }
 
@@ -531,6 +592,7 @@ impl LinkExport {
             offers: parking_lot::Mutex::default(),
             loses_place: parking_lot::Mutex::default(),
             asked: parking_lot::Mutex::default(),
+            waiting: parking_lot::Mutex::default(),
         })
     }
 
@@ -752,9 +814,14 @@ impl LinkExport {
 
     /// Tells a CDJ to load a specific track from our library.
     ///
-    /// Refused until the player has mounted the export, as rekordbox refuses
+    /// Not sent until the player has mounted the export, as rekordbox refuses
     /// a drag to a player (`NG mnt not complete`): a load command to a
-    /// player with nothing mounted is a command it cannot follow.
+    /// player with nothing mounted is a command it cannot follow. Where
+    /// rekordbox refuses, this waits for the player, up to [`WAIT_FOR_MOUNT`],
+    /// and sends the load as it was asked once it has mounted
+    /// ([`LinkExport::send_waiting_loads`]): a deck takes a good while after
+    /// it joins the link, and a person who has just started LINK has no way to
+    /// tell when.
     ///
     /// A track with stems in the stem bank goes to a player that takes them
     /// as a track off the stem player's USB, which is the only source that
@@ -773,14 +840,18 @@ impl LinkExport {
         // asked of it before is not asked again.
         let tried = self.offers.lock().remove(&player_number);
         self.asked.lock().remove(&player_number);
+        self.waiting.lock().remove(&player_number);
         self.catalog.stand_anywhere(player_number);
         let mut stem = false;
         if let Some(player) = &player {
             if !self.files.is_mounted(player.address) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    format!("player {player_number} has not mounted the library yet"),
-                ));
+                tracing::info!(
+                    player = player_number,
+                    track = track_id,
+                    "the player has not mounted the library yet: the load waits for it",
+                );
+                self.waiting.lock().insert(player_number, Waiting { track: track_id, since: std::time::Instant::now() });
+                return Ok(());
             }
             if self.by_stem_player(player, track_id) {
                 // A player does not load again what it holds from the same
@@ -801,8 +872,63 @@ impl LinkExport {
         // within milliseconds, is never taken for one to an earlier command.
         let sent_at = std::time::Instant::now();
         self.send_load(player_number, track_id, stem)?;
-        self.asked.lock().insert(player_number, Asked { track: track_id, stem, sent_at, sends: 1 });
+        self.asked.lock().insert(player_number, Asked { track: track_id, stem, first_sent_at: sent_at, sent_at, sends: 1 });
         Ok(())
+    }
+
+    /// Sends the loads that were asked of players that had not mounted the
+    /// library yet, to the ones that have ([`LinkExport::load_track`]). One
+    /// whose player has not mounted it within [`WAIT_FOR_MOUNT`] is let go. To
+    /// be called every so often while the link is up; answers with the
+    /// players and tracks sent.
+    pub fn send_waiting_loads(&self) -> Vec<(u8, u32)> {
+        self.send_waiting_loads_at(std::time::Instant::now())
+    }
+
+    fn send_waiting_loads_at(&self, now: std::time::Instant) -> Vec<(u8, u32)> {
+        let due: Vec<(u8, Waiting)> = {
+            let mut waiting = self.waiting.lock();
+            if waiting.is_empty() {
+                return Vec::new();
+            }
+            let players = self.beacon.players();
+            let mut due = Vec::new();
+            waiting.retain(|&number, wait| {
+                // A player that is not heard from for a moment is waited for
+                // as one that has not mounted.
+                let mounted = players
+                    .iter()
+                    .find(|player| player.number == number)
+                    .is_some_and(|player| self.files.is_mounted(player.address));
+                match next_wait(wait, mounted, now) {
+                    Wait::Keep => true,
+                    Wait::Send => {
+                        due.push((number, *wait));
+                        false
+                    }
+                    Wait::Drop => {
+                        tracing::warn!(
+                            player = number,
+                            track = wait.track,
+                            "the player did not mount the library in time: the load it waited for is dropped",
+                        );
+                        false
+                    }
+                }
+            });
+            due
+        };
+        // Sent outside the lock, as sending takes it again.
+        let mut sent = Vec::new();
+        for (number, wait) in due {
+            match self.load_track(number, wait.track) {
+                Ok(()) => sent.push((number, wait.track)),
+                Err(error) => {
+                    tracing::warn!(player = number, track = wait.track, %error, "a load that waited for the player could not be sent");
+                }
+            }
+        }
+        sent
     }
 
     fn send_load(&self, player_number: u8, track_id: u32, stem: bool) -> std::io::Result<()> {
@@ -817,7 +943,8 @@ impl LinkExport {
     /// that it did not take it: a deck that is busy says so and does nothing
     /// ([`beacon::LoadReply`]), where a person at the deck would have to ask
     /// again. The same command goes out [`ASK_AGAIN_AFTER`] after the answer,
-    /// up to [`ASKS`] times in all. Not when the player has shown a load
+    /// up to [`ASKS`] times in all; to a player that is not playing it goes on
+    /// every [`ASK_AGAIN_LATER`] for [`ASK_FOR`] from the first. Not when the player has shown a load
     /// since, whether ours taken or one of its own: that is not to be taken
     /// over. A player that does not answer at all is not asked again. To be
     /// called every so often while the link is up; answers with the players
@@ -832,10 +959,13 @@ impl LinkExport {
             return Vec::new();
         }
         let held = self.beacon.held();
+        let players = self.beacon.players();
         let mut again = Vec::new();
         asked.retain(|&number, ask| {
             let shown = held.iter().any(|(player, held)| *player == number && held.first_seen() >= ask.sent_at);
-            match next_ask(ask, self.beacon.load_reply(number), shown, now) {
+            // A player that is playing is asked [`ASKS`] times and no more.
+            let idle = players.iter().find(|player| player.number == number).is_some_and(|player| !player.playing);
+            match next_ask(ask, self.beacon.load_reply(number), shown, idle, now) {
                 Ask::Wait => true,
                 Ask::Done => false,
                 Ask::GiveUp => {
@@ -870,14 +1000,19 @@ impl LinkExport {
     /// and are yet to be asked again: what they hold is not to be sent over
     /// the load.
     fn waiting_to_be_asked_again(&self) -> HashSet<u8> {
-        self.asked
+        let mut players: HashSet<u8> = self
+            .asked
             .lock()
             .iter()
             .filter(|(number, ask)| {
                 self.beacon.load_reply(**number).is_some_and(|reply| reply.declined && reply.at >= ask.sent_at)
             })
             .map(|(number, _)| *number)
-            .collect()
+            .collect();
+        // A load that waits for the player to mount the library is to be
+        // sent first of all.
+        players.extend(self.waiting.lock().keys().copied());
+        players
     }
 
     /// Sends a player the track it holds once more, off the stem player's
@@ -1210,26 +1345,64 @@ mod tests {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let reply = |ms: u64, declined| Some(beacon::LoadReply { at: at(ms), declined });
-        let mut asked = Asked { track: 7, stem: true, sent_at: start, sends: 1 };
+        let mut asked = Asked { track: 7, stem: true, first_sent_at: start, sent_at: start, sends: 1 };
         // No answer yet: waited for, and then let go, as a player that does not
         // answer is not asked again.
-        assert_eq!(next_ask(&asked, None, false, at(500)), Ask::Wait);
-        assert_eq!(next_ask(&asked, None, false, at(2000)), Ask::Done);
+        assert_eq!(next_ask(&asked, None, false, false, at(500)), Ask::Wait);
+        assert_eq!(next_ask(&asked, None, false, false, at(2000)), Ask::Done);
         // Taken.
-        assert_eq!(next_ask(&asked, reply(5, false), false, at(2000)), Ask::Done);
+        assert_eq!(next_ask(&asked, reply(5, false), false, false, at(2000)), Ask::Done);
         // Declined: given a moment, and then asked again.
-        assert_eq!(next_ask(&asked, reply(5, true), false, at(1000)), Ask::Wait);
-        assert_eq!(next_ask(&asked, reply(5, true), false, at(1505)), Ask::Again);
+        assert_eq!(next_ask(&asked, reply(5, true), false, false, at(1000)), Ask::Wait);
+        assert_eq!(next_ask(&asked, reply(5, true), false, false, at(1505)), Ask::Again);
         // Not when it has shown a load since, ours or one of its own.
-        assert_eq!(next_ask(&asked, reply(5, true), true, at(1600)), Ask::Done);
+        assert_eq!(next_ask(&asked, reply(5, true), true, false, at(1600)), Ask::Done);
         // An answer from before the last command is not an answer to it.
         asked = Asked { sent_at: at(1600), sends: 2, ..asked };
-        assert_eq!(next_ask(&asked, reply(5, true), false, at(1700)), Ask::Wait);
-        assert_eq!(next_ask(&asked, reply(5, true), false, at(3700)), Ask::Done);
-        // The last of the asks, declined, is not followed by another.
+        assert_eq!(next_ask(&asked, reply(5, true), false, false, at(1700)), Ask::Wait);
+        assert_eq!(next_ask(&asked, reply(5, true), false, false, at(3700)), Ask::Done);
+        // The last of the asks, declined, is not followed by another when the
+        // player is playing.
         asked.sends = ASKS;
-        assert_eq!(next_ask(&asked, reply(1650, true), false, at(1700)), Ask::GiveUp);
-        assert_eq!(next_ask(&asked, reply(1650, false), false, at(1700)), Ask::Done);
+        assert_eq!(next_ask(&asked, reply(1650, true), false, false, at(1700)), Ask::GiveUp);
+        assert_eq!(next_ask(&asked, reply(1650, false), false, false, at(1700)), Ask::Done);
+    }
+
+    #[test]
+    fn a_player_that_is_not_playing_goes_on_being_asked_for_a_good_while() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let reply = |ms: u64, declined| Some(beacon::LoadReply { at: at(ms), declined });
+        // The fourth ask, declined ten seconds in: a deck that has just joined
+        // the link, as the logs of 2026-12-17 to 20 show them.
+        let fourth = Asked { track: 7, stem: false, first_sent_at: start, sent_at: at(9_900), sends: ASKS };
+        // One that is playing is not asked a fifth time.
+        assert_eq!(next_ask(&fourth, reply(10_000, true), false, false, at(14_000)), Ask::GiveUp);
+        // One that is not is, after a longer moment than the first ones.
+        assert_eq!(next_ask(&fourth, reply(10_000, true), false, true, at(11_000)), Ask::Wait);
+        assert_eq!(next_ask(&fourth, reply(10_000, true), false, true, at(12_900)), Ask::Wait);
+        assert_eq!(next_ask(&fourth, reply(10_000, true), false, true, at(13_005)), Ask::Again);
+        // Taken at last, or a load shown: nothing more is sent.
+        assert_eq!(next_ask(&fourth, reply(10_000, false), false, true, at(13_005)), Ask::Done);
+        assert_eq!(next_ask(&fourth, reply(10_000, true), true, true, at(13_005)), Ask::Done);
+        // Until forty-five seconds from the first ask, and not after.
+        let late = Asked { sent_at: at(43_900), sends: 15, ..fourth };
+        assert_eq!(next_ask(&late, reply(44_000, true), false, true, at(44_700)), Ask::Wait);
+        assert_eq!(next_ask(&late, reply(44_000, true), false, true, at(47_100)), Ask::GiveUp);
+    }
+
+    #[test]
+    fn a_load_waits_for_the_player_to_mount_the_library_and_not_for_ever() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let waiting = Waiting { track: 7, since: start };
+        assert_eq!(next_wait(&waiting, false, start + Duration::from_secs(5)), Wait::Keep);
+        assert_eq!(next_wait(&waiting, true, start + Duration::from_secs(5)), Wait::Send);
+        // Mounted in the last moment, it is still sent.
+        assert_eq!(next_wait(&waiting, true, start + Duration::from_secs(61)), Wait::Send);
+        assert_eq!(next_wait(&waiting, false, start + Duration::from_secs(59)), Wait::Keep);
+        assert_eq!(next_wait(&waiting, false, start + Duration::from_secs(60)), Wait::Drop);
     }
 
     #[test]

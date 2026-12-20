@@ -820,3 +820,53 @@ fn a_load_a_deck_does_not_take_is_asked_again() {
     let Served { link, _dir, .. } = served;
     link.stop();
 }
+
+/// A load asked of a deck that has not mounted the library yet [OBS,
+/// 2026-12-19, CDJ-2000NXS2 1.87: the first loads asked after LINK was started
+/// were refused with an error three times] is not an error: it waits for the
+/// mount and goes out then, as it was asked. A later ask takes its place.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_load_asked_before_the_deck_has_mounted_the_library_waits_for_it() {
+    use rbl_link::LinkState;
+    use rbl_prolink::{load_track_command_from, REKORDBOX_NAME, SLOT_REKORDBOX};
+
+    const LOAD_TRACK: u8 = 0x19;
+
+    let mut deck = Deck::new();
+    let served = serve_on(Ports { player: deck.port(), ..Ports::EPHEMERAL });
+    let (link, track) = (&served.link, served.track);
+    deck.join(link.beacon_ports().0);
+    until("the link did not come up", || link.link_state() == LinkState::Up { number: LINK_DEVICE_NUMBER });
+    let from_rekordbox = |track| {
+        load_track_command_from(REKORDBOX_NAME, LINK_DEVICE_NUMBER, Deck::NUMBER, LINK_DEVICE_NUMBER, SLOT_REKORDBOX, track)
+    };
+
+    // Nothing is mounted: the ask is taken, and nothing goes out.
+    link.load_track(Deck::NUMBER, track).unwrap();
+    link.load_track(Deck::NUMBER, track + 1).unwrap();
+    assert!(link.send_waiting_loads().is_empty(), "the deck has not mounted the library");
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    let mut buffer = [0_u8; 2048];
+    while std::time::Instant::now() < end {
+        if let Ok((length, _)) = deck.socket.recv_from(&mut buffer) {
+            assert_ne!(rbl_prolink::packet_kind(&buffer[..length]), Ok(LOAD_TRACK), "sent before the mount");
+        }
+    }
+
+    // Once the deck has mounted the library, the load goes out: the last one
+    // asked, once.
+    let (export, _) = rbl_link::files::split(&served.path).unwrap();
+    let _main = mount(link.portmap_address(), &export).unwrap();
+    let sent = std::cell::RefCell::new(Vec::new());
+    until("the load that waited was not sent", || {
+        *sent.borrow_mut() = link.send_waiting_loads();
+        !sent.borrow().is_empty()
+    });
+    assert_eq!(sent.into_inner(), [(Deck::NUMBER, track + 1)]);
+    assert_eq!(deck.hear(LOAD_TRACK).0, from_rekordbox(track + 1));
+    assert!(link.send_waiting_loads().is_empty(), "sent once");
+
+    let Served { link, _dir, .. } = served;
+    link.stop();
+}

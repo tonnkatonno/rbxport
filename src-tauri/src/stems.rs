@@ -42,7 +42,7 @@ use crate::state::AppState;
 
 mod auto;
 
-pub use auto::{loaded, played};
+pub use auto::{ahead, loaded, played};
 
 /// Names the stem maker to run instead of the installed one.
 const TOOL_ENV: &str = "RBXPORT_STEM_TOOL";

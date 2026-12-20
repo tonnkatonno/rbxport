@@ -219,6 +219,24 @@ not to a USB, and **Generate Stems** and **Remove Stems** come first. A track
 whose stems you took off with **Remove Stems** is left without.
 `RBXPORT_AUTO_STEMS=0` turns it off.
 
+That takes a quarter of a minute a track, which is slow for a fast set. So when
+a player has a track in, rbxport also makes the stems of the first three tracks
+of each list it would show for it (**Doubles**, the second Doubles list,
+**Transitions**), after the tracks a player is waiting for: the one you pick
+from a list has them already, and loads once, with them. Each track made so takes
+some 270 MB on this computer. `RBXPORT_STEMS_AHEAD=5` makes five of each list,
+`0` none.
+
+A modded player reads stems when it loads a track, and opens its **STEMS** row
+only when you touch it: rbxport cannot do either for it. Loading a track from
+`PLAYER 4 / RBXPORT` on the player, where the **Doubles** and **Transitions**
+lists are too, takes one load when the track has its stems; from `rekordbox`
+it takes a second one.
+
+A load asked for a player that has just joined the link, or has not opened the
+library yet, is not lost any more: it is held and sent once the player is ready,
+and a player at rest that declines it is asked again for 45 seconds.
+
 Linux needs one command first, once. Without it LINK works as before, and the
 status bar says what is missing:
 

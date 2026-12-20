@@ -316,11 +316,14 @@ impl Source for StateSource {
     }
 
     /// A deck has a track in: if it has no stems, they are made, when a deck
-    /// that can use them is on the link ([`crate::stems::loaded`]).
+    /// that can use them is on the link ([`crate::stems::loaded`]), and so are
+    /// those of the first few tracks of its lists, which the DJ may pick next
+    /// ([`crate::stems::ahead`]).
     fn track_loaded(&self, track: u32) {
         let Some(state) = self.0.upgrade() else { return };
         if state.with_link(Session::has_stem_deck) == Some(true) {
             crate::stems::loaded(&state, Arc::clone(&self.1), track);
+            crate::stems::ahead(&state, Arc::clone(&self.1), track);
         }
     }
 
@@ -639,6 +642,11 @@ impl Session {
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(REPORT_EVERY);
                     let Some(state) = weak.upgrade() else { return };
+                    // A load asked of a deck that had not mounted the library
+                    // goes out once it has.
+                    for (player, track) in state.with_link(Session::send_waiting_loads).unwrap_or_default() {
+                        tracing::info!(player, track, "the player has mounted the library: the load it waited for is sent");
+                    }
                     // A deck that said it did not take a load it was asked is
                     // asked again, before anything else is sent it.
                     for (player, track) in state.with_link(Session::retry_declined_loads).unwrap_or_default() {
@@ -741,6 +749,11 @@ impl Session {
     /// See [`LinkExport::retry_declined_loads`].
     pub fn retry_declined_loads(&self) -> Vec<(u8, u32)> {
         self.export.as_ref().map_or_else(Vec::new, LinkExport::retry_declined_loads)
+    }
+
+    /// See [`LinkExport::send_waiting_loads`].
+    pub fn send_waiting_loads(&self) -> Vec<(u8, u32)> {
+        self.export.as_ref().map_or_else(Vec::new, LinkExport::send_waiting_loads)
     }
 
     /// The interface this session runs on, when the stem player is not
